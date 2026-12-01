@@ -155,6 +155,7 @@ it("retains the credential lock and blocks switching when a cancelled probe cann
   await started;
   const op = await f.service.requestOperation({ realm_id: realm, request_id: "unconfirmed-probe", kind: "switch", selection: { mode: "explicit", account_id: "b" } });
   await failure;
+  expect(f.service.getQuotaRefresh(realm)).toMatchObject({ status: "failed", error: "process_stop_unconfirmed" });
   await new Promise(resolve => setImmediate(resolve));
   expect(f.repository.getOperation(op.operation_id)).toMatchObject({ phase: "blocked", error: "process_stop_unconfirmed" });
   expect(f.repository.getRealm(realm)).toMatchObject({ phase: "blocked", last_error: "process_stop_unconfirmed" });

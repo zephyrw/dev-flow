@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { buildServer } from "../../apps/api/src/server.js";
-import { AgyAccountRepository } from "../../packages/agy-accounts/src/repository.js";
+import { accountFixture } from "../fixtures/agy-accounts/service-fixture.js";
 import { setup, plan, project, testConsoleHeaders } from "../helpers.js";
 import { objectHash } from "../../packages/core/src/util.js";
 
@@ -18,8 +18,8 @@ async function fixture() {
   s.engine.submitPlan(initial.id, plan(objectHash(p), "a".repeat(40)), initial.version, "plan");
   const pending = s.engine.get(initial.id);
   s.engine.transition(initial.id, [pending.state], "HUMAN_PENDING", "accept");
-  // No runtime or real account service is installed: HTTP injection cannot launch a CLI.
-  const app = await buildServer(s.engine, { accountService: { getRepository: () => new AgyAccountRepository(s.store) } as any });
+  // This fixture uses in-memory account ports and no CLI runtime.
+  const app = await buildServer(s.engine, { accountService: accountFixture(s.store).service });
   open.push({ app, store: s.store });
   const binding = s.engine.binding(initial.id, "accept");
   return { ...s, app, id: initial.id, binding };

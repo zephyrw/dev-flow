@@ -122,7 +122,7 @@ it.each(["waiting", "result_then_stderr", "unconfirmed", "stderr_conflict", "std
       const repo = await repository(s.root);
       const p = project(repo.repo);
       s.store.put("project", p.id, p.id, p);
-      const created = s.engine.create({ project_id: p.id, title: "AGY resumed quota fixture", request: "fixture",
+      const created = s.engine.create({ project_id: p.id, title: "AGY resumed quota", request: "fixture",
         complexity: "simple", workspace_mode: "existing_workspace" }, "resumed-quota-create");
       await s.engine.git.prepare(p, created.id, "existing_workspace", { main: repo.baseline });
       s.store.put("plan", `${created.id}-1`, created.id, { revision: 1, hash: "plan", plan: plan("project", repo.baseline) });

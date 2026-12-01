@@ -236,17 +236,17 @@ export class AgyEnrollmentService {
     const accountId = existing?.id ?? candidateId;
     // 只在身份核验后将保存包绑定到最终账号 ID，旧 secret_ref 尚未改变。
     const accepted = (currentOnly && !existing) || expected ? captured : await this.authHost.captureActive(realmId, accountId);
-    if (identityOnly) {
-      const latest = await this.authHost.inspectActive(realmId);
-      if (!latest.exists) return { success: false, error: "active_credential_missing" };
-      if ((existing?.identity.subject && identity.subject && existing.identity.subject !== identity.subject) ||
-          [accepted.auth, latest.auth].some(auth =>
-            (auth?.email && auth.email.trim().toLowerCase() !== email) ||
-            (auth?.subject && identity.subject && auth.subject !== identity.subject)) ||
-          !(await this.authHost.compareActive(realmId, captured.secret_ref)) ||
-          (accepted !== captured && !(await this.authHost.compareActive(realmId, accepted.secret_ref))))
-        return { success: false, error: "external_change" };
-    }
+    const latest = identityOnly ? await this.authHost.inspectActive(realmId) : null;
+    if (latest && !latest.exists) return { success: false, error: "active_credential_missing" };
+    const activeChanged = latest !== null && (
+      (existing?.identity.subject && identity.subject && existing.identity.subject !== identity.subject) ||
+      [accepted.auth, latest.auth].some(auth =>
+        (auth?.email && auth.email.trim().toLowerCase() !== email) ||
+        (auth?.subject && identity.subject && auth.subject !== identity.subject)) ||
+      !(await this.authHost.compareActive(realmId, captured.secret_ref)) ||
+      (accepted !== captured && !(await this.authHost.compareActive(realmId, accepted.secret_ref)))
+    );
+    if (activeChanged) return { success: false, error: "external_change" };
     this.requireContext(realmId, context);
     const timestamp = new Date().toISOString();
     const subject = identity.subject ?? (identityOnly ? existing?.identity.subject : undefined);

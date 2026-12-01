@@ -1237,7 +1237,9 @@ export class AgyAccountService {
       state.status = error?.name === "AbortError" ? "cancelled" : "failed";
       if (state.status === "cancelled")
         return { ...this.getPresentation(realmId), refresh_scope: "active_only" as const, refresh_errors: [] };
-      state.error = error instanceof AccountServiceError ? error.code : "quota_refresh_failed";
+      state.error = error instanceof AccountServiceError ? error.code
+        : String(error?.code ?? error?.message ?? "").toLowerCase() === "process_stop_unconfirmed"
+          ? "process_stop_unconfirmed" : "quota_refresh_failed";
       throw error;
     }).finally(() => {
       clearTimeout(deadline);
@@ -1301,7 +1303,7 @@ export class AgyAccountService {
         const rawCode = String(failure?.code ?? failure?.message ?? "");
         if (rawCode.toLowerCase() === "process_stop_unconfirmed") {
           if (trace) { trace.outcome = "failed"; trace.reason = "process_stop_unconfirmed"; }
-          throw new AccountServiceError("process_stop_unconfirmed");
+          throw error;
         }
         if (signal.aborted) {
           if (trace) {
