@@ -100,10 +100,42 @@ export interface OperationReceipt {
 }
 
 type QuotaRefreshFailure = { account_id: string; error?: string };
-const QUOTA_REFRESH_ATTEMPTS = 2;
+const QUOTA_QUERY_TIMEOUT_MS = 120_000;
+const QUOTA_STARTUP_TIMEOUT_MS = 30_000;
+const QUOTA_REFRESH_TIMEOUT_MS = 180_000;
+const QUOTA_REFRESH_BACKOFF_MS = [1_000, 3_000];
 const RETRYABLE_QUOTA_REFRESH_ERRORS = new Set([
-  "probe_timeout", "network_error", "agy_usage_prepare_timeout", "probe_identity_busy", "quota_response_unverified",
+  "probe_startup_timeout", "probe_timeout", "network_error", "agy_usage_prepare_timeout",
+  "probe_identity_busy", "quota_response_unverified", "quota_response_incomplete",
 ]);
+const QUOTA_AUTH_FAILURE = /^(?:authentication_required|invalid_grant|unauthenticated|auth_invalid|login_required|HTTP_401)$/i;
+
+type QuotaRefreshState = {
+  id: string;
+  status: "running" | "succeeded" | "failed" | "cancelled";
+  phase?: "queued" | "starting" | "querying" | "retrying";
+  account_id?: string;
+  auth_epoch?: number;
+  pending_account_ids?: string[];
+  scope?: "active_only" | "all";
+  started_at: string;
+  finished_at?: string;
+  error?: string;
+  refresh_errors?: QuotaRefreshFailure[];
+};
+type QuotaRefreshAttempt = {
+  attempt: number;
+  started_at: string;
+  process_started_at?: string;
+  process_exited_at?: string;
+  result_received_at?: string;
+  finished_at?: string;
+  outcome?: "succeeded" | "failed" | "preempted" | "cancelled";
+  reason?: string;
+};
+type QuotaRefreshResult = ReturnType<AgyAccountService["getPresentation"]> & {
+  refresh_scope: "active_only"; refresh_errors: QuotaRefreshFailure[];
+};
 
 export interface AgyUsageRequest {
   force_model_probe?: boolean;
@@ -215,7 +247,6 @@ export class AgyAccountService {
   private workflowWaitValidator?: (ref: WorkflowWaitReference) => boolean;
   private workflowWaitDiscarded?: (ref: WorkflowWaitReference) => void;
   private lastActiveQuotaProbe = new Map<string, number>();
-  private pendingQuotaFollowUpRealms = new Set<string>();
   private cachedExecutableFingerprint?: string;
 
   private async resolveExecutableFingerprint(): Promise<string | undefined> {
@@ -688,6 +719,9 @@ export class AgyAccountService {
   }
 
   async checkActiveAccount(realmId = "default-agy-realm") {
+    if (this.activeQuotaAttemptRealm === realmId) {
+      return { status: "unconfirmed" as const, account_id: this.repository.getRealm(realmId)?.active_account_id };
+    }
     return this.coordinator.enqueue(async () => {
       const current = this.repository.getRealm(realmId);
       if (current?.pending_operation_id || current?.phase === "blocked")
@@ -824,7 +858,7 @@ export class AgyAccountService {
     return { operation_id: latest.operation_id, revision: latest.revision, phase: latest.phase };
   }
 
-  private async syncActiveAccountFromHostLocked(realmId = "default-agy-realm"): Promise<{
+  private async syncActiveAccountFromHostLocked(realmId = "default-agy-realm", signal?: AbortSignal): Promise<{
     active_account_id: string | null;
     matched: boolean;
     email?: string;
@@ -862,8 +896,10 @@ export class AgyAccountService {
     }
 
     try {
+      signal?.throwIfAborted();
       const expectedSecretRef = realm.active_secret_ref;
       const inspection = await this.authHost.inspectActive(realmId, expectedSecretRef ?? undefined);
+      signal?.throwIfAborted();
       // A switch can be accepted while a host RPC is in flight. Never overwrite
       // its reservation with the realm snapshot taken before that await.
       realm = this.repository.getRealm(realmId)!;
@@ -901,6 +937,7 @@ export class AgyAccountService {
       }
       if (!matched) {
         for (const account of accounts) {
+          signal?.throwIfAborted();
           if (hasAccountIdentityMismatch(account)) continue;
           // A saved blob may have been mislabelled by an older quota refresh.
           // Matching its bytes must not override a contradictory real identity.
@@ -915,17 +952,21 @@ export class AgyAccountService {
 
       if (!matched && !activeEmail) {
         try {
-          const probed = await this.probe.probeIdentity();
+          signal?.throwIfAborted();
+          const probed = await this.probe.probeIdentity(signal ? { signal } : undefined);
           if (probed?.email) {
             activeEmail = probed.email.trim().toLowerCase();
           }
-        } catch {
+        } catch (error) {
+          if (signal && (error as { code?: string })?.code === "PROCESS_STOP_UNCONFIRMED") throw error;
+          signal?.throwIfAborted();
           // ignore probe error
         }
       }
 
       // 若二进制凭据已刷新，但邮箱与已管理账号一致，自动同步最新凭据引用并自愈登录失效状态
       if (!matched && activeEmail) {
+        signal?.throwIfAborted();
         const byEmail = accounts.find(
           (a) => a.identity.email.trim().toLowerCase() === activeEmail,
         );
@@ -934,6 +975,7 @@ export class AgyAccountService {
             const captured = await this.authHost.captureActive(realmId, byEmail.id);
             if (captured.auth?.email?.trim().toLowerCase() !== activeEmail) throw new AccountServiceError("external_change");
             if (!(await this.authHost.compareActive(realmId, captured.secret_ref))) throw new AccountServiceError("external_change");
+            signal?.throwIfAborted();
             this.saveCapture(realmId, byEmail.id, captured, true);
             matched = this.repository.getAccount(realmId, byEmail.id) ?? byEmail;
           } catch {
@@ -944,6 +986,7 @@ export class AgyAccountService {
           try {
             const newId = `acc_${randomUUID()}`;
             const captured = await this.authHost.captureActive(realmId, newId);
+            signal?.throwIfAborted();
             if (captured.auth?.email?.trim().toLowerCase() !== activeEmail) throw new AccountServiceError("external_change");
             const nowIso = this.clock.toISOString();
             const newAcc: AgyAccount = {
@@ -979,6 +1022,7 @@ export class AgyAccountService {
         }
       }
 
+      signal?.throwIfAborted();
       realm = this.repository.getRealm(realmId)!;
       if (realm.pending_operation_id)
         return { active_account_id: realm.active_account_id, matched: false };
@@ -1022,23 +1066,15 @@ export class AgyAccountService {
     }
   }
 
-  private quotaRefreshes = new Map<string, Promise<ReturnType<AgyAccountService["getPresentation"]> & {
-    refresh_scope: "active_only" | "all"; refresh_errors: QuotaRefreshFailure[];
-  }>>();
+  private quotaRefreshes = new Map<string, {
+    state: QuotaRefreshState; abort: AbortController; pending: Promise<QuotaRefreshResult>;
+  }>();
+  private activeQuotaAttemptRealm?: string;
   private nextQuotaCheck = new Map<string, number>();
   private backgroundProbeAbort?: AbortController;
   private beginBackgroundProbe(realmId: string, timeoutMs = 15000) {
-    const realm = this.repository.getRealm(realmId);
-    if (realm?.last_error === "process_stop_unconfirmed") {
-      if (!this.backgroundProbeAbort) {
-        realm.last_error = undefined;
-        if (realm.phase === "blocked") realm.phase = "idle";
-        realm.revision++;
-        this.repository.saveRealm(realm);
-      } else {
-        throw new AccountServiceError("process_stop_unconfirmed");
-      }
-    }
+    if (this.repository.getRealm(realmId)?.last_error === "process_stop_unconfirmed")
+      throw new AccountServiceError("process_stop_unconfirmed");
     const abort = new AbortController(); this.backgroundProbeAbort = abort;
     const deadline = setTimeout(() => abort.abort(new AccountServiceError("quota_refresh_timeout")), timeoutMs);
     return { abort, finish: () => { clearTimeout(deadline); if (this.backgroundProbeAbort === abort) this.backgroundProbeAbort = undefined; } };
@@ -1056,51 +1092,29 @@ export class AgyAccountService {
     return true;
   }
   getQuotaRefresh(realmId = "default-agy-realm") {
-    const state = this.repository.getRecord<{ id: string; status: "running" | "succeeded" | "failed" | "cancelled";
-      account_id?: string; pending_account_ids?: string[]; scope?: "active_only" | "all"; started_at: string; finished_at?: string;
-      error?: string; refresh_errors?: QuotaRefreshFailure[] }>("agy_quota_refresh", realmId) ?? null;
-    if (state?.status === "running" && !this.quotaRefreshes.has(realmId)) {
-      return { ...state, status: "failed" as const, pending_account_ids: [], error: "refresh_interrupted" };
+    const state = this.repository.getRecord<QuotaRefreshState>("agy_quota_refresh", realmId) ?? null;
+    if (state?.status === "running" && this.quotaRefreshes.get(realmId)?.state.id !== state.id) {
+      return { ...state, status: "failed" as const, phase: undefined, pending_account_ids: [], error: "refresh_interrupted" };
     }
     return state;
   }
+
   requestQuotaRefresh(realmId = "default-agy-realm", force = false, scope: "active_only" | "all" = "active_only") {
-    const account = this.repository.getRealm(realmId)?.active_account_id ?? undefined;
+    const realm = this.repository.getRealm(realmId);
+    const account = realm?.active_account_id ?? undefined;
     const existingState = this.getQuotaRefresh(realmId);
-    if (this.quotaRefreshes.has(realmId)) {
-      if (account && existingState?.account_id && existingState.account_id !== account) {
-        const previous = this.quotaRefreshes.get(realmId);
-        this.backgroundProbeAbort?.abort();
-        if (!this.pendingQuotaFollowUpRealms.has(realmId)) {
-          this.pendingQuotaFollowUpRealms.add(realmId);
-          void Promise.resolve(previous)
-            .catch(() => {})
-            .finally(() => {
-              this.pendingQuotaFollowUpRealms.delete(realmId);
-              if (!this.closing) void this.syncAndRefreshQuotas(realmId, scope).catch(() => {});
-            });
-        }
-        return {
-          ...(existingState ?? {
-            id: randomUUID(),
-            status: "running" as const,
-            scope: "active_only" as const,
-            started_at: this.clock.toISOString(),
-          }),
-          account_id: account,
-          pending_account_ids: [...new Set([existingState.account_id, account])],
-        };
-      }
-      return existingState;
-    }
+    const running = this.quotaRefreshes.get(realmId)?.state;
+    if (running && running.account_id === account && running.auth_epoch === realm?.auth_epoch) return existingState;
     const saved = account ? this.repository.getAccount(realmId, account) : undefined;
     const snapshots = account ? this.repository.listQuotaSnapshots(realmId, account) : [];
     const recent = (at: string) => this.clock.now() - Date.parse(at) < 60_000;
     const recentlyRefreshed = existingState?.status === "succeeded" &&
-      existingState.account_id === account && existingState.finished_at && recent(existingState.finished_at);
-    if (scope === "active_only" && !force && saved?.state !== "reauth_required" &&
+      existingState.account_id === account && existingState.auth_epoch === realm?.auth_epoch &&
+      existingState.finished_at && recent(existingState.finished_at);
+    if (!running && scope === "active_only" && !force && saved?.state !== "reauth_required" &&
         !saved?.auth.quota_verification_pending && snapshots.length > 0 &&
-        (recentlyRefreshed || snapshots.every(snapshot => snapshot.capability_verified && recent(snapshot.observed_at))))
+        (recentlyRefreshed || snapshots.every(snapshot => snapshot.auth_epoch === realm?.auth_epoch &&
+          snapshot.capability_verified && recent(snapshot.observed_at))))
       return { status: "fresh" as const, account_id: account, pending_account_ids: [] as string[] };
     void this.syncAndRefreshQuotas(realmId, scope).catch(() => {});
     return this.getQuotaRefresh(realmId);
@@ -1187,7 +1201,7 @@ export class AgyAccountService {
         if (this.retainUnconfirmedProbe(realmId, error, release)) release = undefined;
         throw error;
       } finally { finish(); await release?.(); }
-    }, "background");
+    });
   }
 
   /** Read the native list under one account identity, never rotate other accounts. */
@@ -1197,37 +1211,59 @@ export class AgyAccountService {
   }
 
   syncAndRefreshQuotas(realmId = "default-agy-realm", _scope: "active_only" | "all" = "active_only") {
-    const scope = "active_only" as const;
+    if (this.closing) return Promise.reject(new AccountServiceError("account_service_closing"));
+    const realm = this.repository.getRealm(realmId);
+    const accountId = realm?.active_account_id ?? undefined;
     const existing = this.quotaRefreshes.get(realmId);
-    if (existing) return existing;
-    const activeAccountId = this.repository.getRealm(realmId)?.active_account_id ?? undefined;
-    const state = {
-      id: randomUUID(),
-      status: "running",
-      scope,
-      account_id: activeAccountId,
-      pending_account_ids: activeAccountId ? [activeAccountId] : [],
+    if (existing && existing.state.account_id === accountId && existing.state.auth_epoch === realm?.auth_epoch)
+      return existing.pending;
+
+    existing?.abort.abort();
+    const abort = new AbortController();
+    const state: QuotaRefreshState = {
+      id: randomUUID(), status: "running", phase: "queued", scope: "active_only",
+      account_id: accountId, auth_epoch: realm?.auth_epoch,
+      pending_account_ids: accountId ? [accountId] : [],
       started_at: this.clock.toISOString(),
     };
+    const attempts: QuotaRefreshAttempt[] = [];
+    const deadline = setTimeout(() => abort.abort(new AccountServiceError("quota_refresh_timeout")), QUOTA_REFRESH_TIMEOUT_MS);
     this.repository.putRecord("agy_quota_refresh", realmId, realmId, state);
-    const pending = this.refreshActiveQuota(realmId).then(result => {
-      this.repository.putRecord("agy_quota_refresh", realmId, realmId, { ...state,
-        status: result.refresh_errors.length ? "failed" : "succeeded",
-        pending_account_ids: [],
-        refresh_errors: result.refresh_errors,
-        finished_at: this.clock.toISOString() });
-      return result;
+    const pending = this.refreshActiveQuota(realmId, state, attempts, abort.signal).then(refreshErrors => {
+      state.status = refreshErrors.length ? "failed" : "succeeded";
+      state.refresh_errors = refreshErrors;
+      return { ...this.getPresentation(realmId), refresh_scope: "active_only" as const, refresh_errors: refreshErrors };
     }, error => {
-      this.repository.putRecord("agy_quota_refresh", realmId, realmId, { ...state,
-        status: error?.name === "AbortError" ? "cancelled" : "failed",
-        pending_account_ids: [],
-        error: error?.name === "AbortError" ? undefined : error instanceof AccountServiceError ? error.code : "quota_refresh_failed",
-        finished_at: this.clock.toISOString() });
-      if (error?.name === "AbortError") return { ...this.getPresentation(realmId), refresh_scope: scope, refresh_errors: [] };
+      state.status = error?.name === "AbortError" ? "cancelled" : "failed";
+      if (state.status === "cancelled")
+        return { ...this.getPresentation(realmId), refresh_scope: "active_only" as const, refresh_errors: [] };
+      state.error = error instanceof AccountServiceError ? error.code : "quota_refresh_failed";
       throw error;
-    }).finally(() => this.quotaRefreshes.delete(realmId));
-    this.quotaRefreshes.set(realmId, pending);
+    }).finally(() => {
+      clearTimeout(deadline);
+      state.phase = undefined;
+      state.pending_account_ids = [];
+      state.finished_at = this.clock.toISOString();
+      this.writeQuotaRefreshState(realmId, state);
+      if (this.quotaRefreshes.get(realmId)?.state === state) this.quotaRefreshes.delete(realmId);
+      this.saveQuotaRefreshAudit(realmId, state, "quota_refresh_finished", {
+        status: state.status, reason: state.error ?? state.refresh_errors?.[0]?.error,
+        queued_at: state.started_at, finished_at: state.finished_at, attempts,
+      });
+    });
+    this.quotaRefreshes.set(realmId, { state, abort, pending });
     return pending;
+  }
+
+  private writeQuotaRefreshState(realmId: string, state: QuotaRefreshState) {
+    if (this.repository.getRecord<QuotaRefreshState>("agy_quota_refresh", realmId)?.id === state.id)
+      this.repository.putRecord("agy_quota_refresh", realmId, realmId, state);
+  }
+
+  private saveQuotaRefreshAudit(realmId: string, state: QuotaRefreshState, action: string, details: Record<string, unknown>) {
+    this.repository.saveAudit({ audit_id: randomUUID(), realm_id: realmId, account_id: state.account_id,
+      event_seq: (this.repository.listAudits(realmId, 1)[0]?.event_seq ?? 0) + 1,
+      action, details: { refresh_id: state.id, ...details }, timestamp: this.clock.toISOString() });
   }
 
   private async quotaRotationBusy(realmId: string): Promise<boolean> {
@@ -1239,159 +1275,192 @@ export class AgyAccountService {
       this.repository.listPermits(realmId).some(permit => permit.status !== "released");
   }
 
-  private refreshActiveQuota(realmId: string) {
-    const queued = Date.now();
-    return this.coordinator.enqueue(async () => {
-      const started = Date.now();
-      this.cleanStalePendingOperationLocked(realmId);
-      const timeoutMs = this.initializeSettings(realmId).probe_timeout_seconds * 1000;
-      const { abort, finish } = this.beginBackgroundProbe(realmId, QUOTA_REFRESH_ATTEMPTS * timeoutMs + 15000);
-
-      // 确保持有 domainLock 以便切换凭据与执行 probe
-      let temporaryLockRelease: (() => Promise<void>) | undefined;
-      if (!this.authHost.isDomainLockHeld(realmId)) {
-        try {
-          const lockRes = await this.authHost.acquireDomainLock(realmId);
-          if (lockRes.acquired && lockRes.release) {
-            temporaryLockRelease = lockRes.release;
-          }
-        } catch {
-          // ignore
-        }
-      }
-
-      let activeAccountId = this.repository.getRealm(realmId)?.active_account_id;
-      const refreshErrors: QuotaRefreshFailure[] = [];
-
-      try {
-        if (!this.authHost.isDomainLockHeld(realmId))
-          throw new AccountServiceError("domain_lock_not_held");
-        if (this.repository.getRealm(realmId)?.pending_operation_id)
-          throw new AccountServiceError("operation_in_progress");
-        // 1. 同步对齐外部真实活动账号 (直接调用私有 Locked 方法，避免 coordinator 队列死锁)
-        await this.syncActiveAccountFromHostLocked(realmId);
-        const realm = this.repository.getRealm(realmId);
-        activeAccountId = realm?.active_account_id;
-        let acc = activeAccountId ? this.repository.getAccount(realmId, activeAccountId) : undefined;
-        if (!acc || !realm) throw new AccountServiceError("active_account_unavailable");
-        const authEpoch = realm.auth_epoch;
-
-        if (acc.state === "reauth_required" &&
-            acc.auth.last_local_auth_failure_revision === acc.credential_revision) {
-          refreshErrors.push({ account_id: acc.id, error: "authentication_required" });
-        } else {
-          try {
-            const { observation, pools } = await this.probeActiveQuotaWithRetry(realmId, acc, authEpoch, timeoutMs, abort.signal);
-            const captured = await this.captureUsageCredential(realmId, acc);
-            abort.signal.throwIfAborted();
-            const current = this.repository.getRealm(realmId);
-            if (current?.active_account_id !== acc.id || current.auth_epoch !== authEpoch || current.pending_operation_id)
-              throw new AccountServiceError("account_identity_changed");
-            if (!this.authHost.isDomainLockHeld(realmId)) throw new AccountServiceError("domain_lock_lost");
-            this.saveCapture(realmId, acc.id, captured);
-            acc = this.repository.getAccount(realmId, acc.id) ?? acc;
-            for (const pool of pools) {
-              this.repository.saveQuotaSnapshot({
-                id: randomUUID(),
-                realm_id: realmId,
-                account_id: acc.id,
-                auth_epoch: authEpoch,
-                pool_id: pool.pool_id,
-                model_ids: pool.model_ids,
-                plan_tier: observation.plan_tier,
-                source: "official_cli_usage",
-                cli_version: observation.cli_version,
-                parser_revision: 1,
-                executable_fingerprint: observation.executable_fingerprint,
-                capability_verified: true,
-                observed_at: this.clock.toISOString(),
-                windows: pool.windows,
-              });
-            }
-            const observedState = pools.every(pool => pool.windows.some(window => window.remaining_fraction === 0))
-              ? "waiting_quota" : "ready";
-            if (acc.state === "disabled") acc.state_before_disabled = observedState;
-            else acc.state = observedState;
-            acc.enrollment_completed_at ??= this.clock.toISOString();
-            acc.auth.last_authenticated_request_at = this.clock.toISOString();
-            acc.auth.quota_verification_pending = undefined;
-            acc.auth.last_auth_error = undefined;
-            acc.auth.last_local_auth_failure_revision = undefined;
-            this.repository.saveAccount(acc);
-            current.active_secret_ref = captured.secret_ref;
-            if (["idle", "blocked"].includes(current.phase) && current.last_error === "external_change") {
-              current.phase = "idle";
-              current.last_error = undefined;
-            } else if (current.phase === "idle" && current.last_error === "auth_host_capability_unavailable") {
-              current.last_error = undefined;
-            }
-            current.revision++;
-            this.repository.saveRealm(current);
-          } catch (err: any) {
-            if (this.retainUnconfirmedProbe(realmId, err, temporaryLockRelease)) { temporaryLockRelease = undefined; throw err; }
-            abort.signal.throwIfAborted();
-            const code = String(err?.code ?? err?.message ?? err);
-            if (/^(?:authentication_required|invalid_grant|unauthenticated|auth_invalid|login_required|HTTP_401)$/i.test(code)) {
-              const current = this.repository.getRealm(realmId);
-              const latest = this.repository.getAccount(realmId, acc.id);
-              if (current?.active_account_id === acc.id && current.auth_epoch === authEpoch &&
-                  !current.pending_operation_id && latest?.revision === acc.revision && latest.state !== "disabled") {
-                acc = { ...latest, revision: latest.revision + 1, state: "reauth_required",
-                  auth: { ...latest.auth, last_auth_error: "authentication_required",
-                    last_local_auth_failure_revision: latest.credential_revision } };
-                this.repository.saveAccount(acc);
-              }
-            }
-            const error = acc.state === "reauth_required" ? "authentication_required"
-              : RETRYABLE_QUOTA_REFRESH_ERRORS.has(code) ? code : "quota_probe_failed";
-            refreshErrors.push({ account_id: acc.id, error });
-          }
-        }
-      } finally {
-        finish();
-        this.audit?.record({ realm_id: realmId, account_id: activeAccountId ?? undefined,
-          action: "quota_refresh_timing", details: { queue_ms: started - queued, total_ms: Date.now() - started } });
-        if (temporaryLockRelease) {
-          try {
-            await temporaryLockRelease();
-          } catch {
-            // ignore
-          }
-        }
-      }
-
-      return { ...this.getPresentation(realmId), refresh_scope: "active_only" as const, refresh_errors: refreshErrors };
-    }, "background");
-  }
-
-  private async probeActiveQuotaWithRetry(realmId: string, account: AgyAccount, authEpoch: number, timeoutMs: number, signal: AbortSignal) {
-    for (let attempt = 1; ; attempt++) {
+  private async refreshActiveQuota(realmId: string, state: QuotaRefreshState, attempts: QuotaRefreshAttempt[], signal: AbortSignal) {
+    for (let attempt = 1, failures = 0; ; attempt++) {
       signal.throwIfAborted();
-      if (attempt > 1 && !(await this.activeAccountMatches(realmId, account, account.secret_ref)))
-        throw new AccountServiceError("external_change");
-      signal.throwIfAborted();
-      const current = this.repository.getRealm(realmId);
-      if (current?.active_account_id !== account.id || current.auth_epoch !== authEpoch || current.pending_operation_id)
-        throw new AccountServiceError("account_identity_changed");
-      if (!this.authHost.isDomainLockHeld(realmId)) throw new AccountServiceError("domain_lock_lost");
-
+      const preempted = new AbortController();
+      const attemptSignal = AbortSignal.any([signal, preempted.signal]);
+      let trace: QuotaRefreshAttempt | undefined;
       try {
-        const observation = await this.probeAccountUsage(realmId, account, timeoutMs, signal);
-        signal.throwIfAborted();
-        const pools = observation.pools.filter(pool => isQuotaPoolVerified(observation, pool));
-        if (!pools.length) throw new AccountServiceError("quota_response_unverified");
-        return { observation, pools };
+        await this.coordinator.enqueue(async () => {
+          this.activeQuotaAttemptRealm = realmId;
+          trace = { attempt, started_at: this.clock.toISOString() };
+          attempts.push(trace);
+          state.phase = "starting";
+          this.writeQuotaRefreshState(realmId, state);
+          try {
+            await this.observeActiveQuota(realmId, state, trace, attemptSignal);
+          } finally {
+            this.activeQuotaAttemptRealm = undefined;
+          }
+        }, "background", { signal, onPreempt: () => preempted.abort() });
+        if (trace) trace.outcome = "succeeded";
+        return [];
       } catch (error) {
         const failure = error as { code?: string; message?: string };
-        const reason = failure?.code ?? failure?.message ?? "";
-        if (!RETRYABLE_QUOTA_REFRESH_ERRORS.has(reason)) throw error;
-        signal.throwIfAborted();
-        this.repository.saveAudit({ audit_id: randomUUID(), realm_id: realmId, account_id: account.id,
-          event_seq: (this.repository.listAudits(realmId, 1)[0]?.event_seq ?? 0) + 1,
-          action: "quota_refresh_attempt_failed", details: { attempt, reason }, timestamp: this.clock.toISOString() });
-        if (attempt === QUOTA_REFRESH_ATTEMPTS) throw error;
-        await wait(500, undefined, { signal });
+        const rawCode = String(failure?.code ?? failure?.message ?? "");
+        if (rawCode.toLowerCase() === "process_stop_unconfirmed") {
+          if (trace) { trace.outcome = "failed"; trace.reason = "process_stop_unconfirmed"; }
+          throw new AccountServiceError("process_stop_unconfirmed");
+        }
+        if (signal.aborted) {
+          if (trace) {
+            const cancelled = signal.reason?.name === "AbortError";
+            trace.outcome = cancelled ? "cancelled" : "failed";
+            trace.reason = cancelled ? "refresh_cancelled" : "quota_refresh_timeout";
+          }
+          signal.throwIfAborted();
+        }
+        if (preempted.signal.aborted) {
+          if (trace) { trace.outcome = "preempted"; trace.reason = "foreground_operation"; }
+          state.phase = "queued";
+          this.writeQuotaRefreshState(realmId, state);
+          continue;
+        }
+
+        const retryable = RETRYABLE_QUOTA_REFRESH_ERRORS.has(rawCode);
+        const reason = retryable ? rawCode : QUOTA_AUTH_FAILURE.test(rawCode) ? "authentication_required"
+          : ["operation_in_progress", "active_account_unavailable", "domain_lock_not_held", "domain_lock_lost",
+            "external_change", "identity_unverified", "account_identity_changed"].includes(rawCode)
+            ? rawCode : "quota_probe_failed";
+        if (trace) { trace.outcome = "failed"; trace.reason = reason; }
+        this.saveQuotaRefreshAudit(realmId, state, "quota_refresh_attempt_failed", { attempt, reason });
+        // These errors describe the request rather than an individual account's quota.
+        if (!state.account_id || ["operation_in_progress", "domain_lock_not_held", "domain_lock_lost"].includes(reason))
+          throw new AccountServiceError(reason);
+        if (!retryable || failures === QUOTA_REFRESH_BACKOFF_MS.length)
+          return [{ account_id: state.account_id, error: reason }];
+
+        state.phase = "retrying";
+        this.writeQuotaRefreshState(realmId, state);
+      } finally {
+        if (trace) trace.finished_at = this.clock.toISOString();
+        // Keep a bounded trace even when foreground operations repeatedly interrupt it.
+        if (attempts.length > 24) attempts.shift();
       }
+
+      try {
+        await wait(QUOTA_REFRESH_BACKOFF_MS[failures++]!, undefined, { signal });
+      } catch (error) {
+        signal.throwIfAborted();
+        throw error;
+      }
+    }
+  }
+
+  private async observeActiveQuota(realmId: string, state: QuotaRefreshState, trace: QuotaRefreshAttempt, signal: AbortSignal) {
+    let release: (() => Promise<void>) | undefined;
+    try {
+      signal.throwIfAborted();
+      this.cleanStalePendingOperationLocked(realmId);
+      if (this.repository.getRealm(realmId)?.last_error === "process_stop_unconfirmed")
+        throw new AccountServiceError("process_stop_unconfirmed");
+      if (!this.authHost.isDomainLockHeld(realmId)) {
+        const lock = await this.authHost.acquireDomainLock(realmId);
+        if (!lock.acquired) throw new AccountServiceError("domain_lock_not_held");
+        release = lock.release;
+      }
+      signal.throwIfAborted();
+      if (this.repository.getRealm(realmId)?.pending_operation_id)
+        throw new AccountServiceError("operation_in_progress");
+      await this.syncActiveAccountFromHostLocked(realmId, signal);
+      signal.throwIfAborted();
+      const realm = this.repository.getRealm(realmId);
+      const activeId = realm?.active_account_id;
+      const acc = activeId ? this.repository.getAccount(realmId, activeId) : undefined;
+      if (!realm || !acc) throw new AccountServiceError("active_account_unavailable");
+      if (realm.pending_operation_id) throw new AccountServiceError("operation_in_progress");
+      if (state.account_id && (acc.id !== state.account_id || realm.auth_epoch !== state.auth_epoch))
+        throw new AccountServiceError("account_identity_changed");
+      state.account_id = acc.id;
+      state.auth_epoch = realm.auth_epoch;
+      state.pending_account_ids = [acc.id];
+      this.writeQuotaRefreshState(realmId, state);
+      if (acc.state === "reauth_required" && acc.auth.last_local_auth_failure_revision === acc.credential_revision)
+        throw new AccountServiceError("authentication_required");
+
+      let observation: AccountProbeResult;
+      try {
+        observation = await this.probeAccountUsage(realmId, acc, QUOTA_QUERY_TIMEOUT_MS, signal, undefined, {
+          startupTimeoutMs: QUOTA_STARTUP_TIMEOUT_MS,
+          onProgress: phase => {
+            if (phase === "started") {
+              trace.process_started_at = this.clock.toISOString();
+              if (!signal.aborted) {
+                state.phase = "querying";
+                this.writeQuotaRefreshState(realmId, state);
+              }
+            } else if (phase === "exited") trace.process_exited_at = this.clock.toISOString();
+            else trace.result_received_at = this.clock.toISOString();
+          },
+        });
+      } catch (error) {
+        const failure = error as { code?: string; message?: string };
+        if (!signal.aborted && QUOTA_AUTH_FAILURE.test(failure?.code ?? failure?.message ?? "")) {
+          const current = this.repository.getRealm(realmId);
+          const latest = this.repository.getAccount(realmId, acc.id);
+          if (current?.active_account_id === acc.id && current.auth_epoch === state.auth_epoch &&
+              !current.pending_operation_id && latest?.revision === acc.revision && latest.state !== "disabled") {
+            this.repository.saveAccount({ ...latest, revision: latest.revision + 1, state: "reauth_required",
+              auth: { ...latest.auth, last_auth_error: "authentication_required",
+                last_local_auth_failure_revision: latest.credential_revision } });
+          }
+        }
+        throw error;
+      }
+      signal.throwIfAborted();
+      const pools = observation.pools.filter(pool => isQuotaPoolVerified(observation, pool));
+      if (!pools.length) throw new AccountServiceError("quota_response_unverified");
+      const returned = new Set(pools.map(pool => pool.pool_id));
+      const expected = this.repository.listQuotaSnapshots(realmId, acc.id).filter(snapshot =>
+        snapshot.capability_verified && AGY_MODEL_POOL_IDS.includes(snapshot.pool_id) && !isArgonQuotaPool(snapshot.pool_id));
+      if (expected.some(snapshot => !returned.has(snapshot.pool_id)))
+        throw new AccountServiceError("quota_response_incomplete");
+
+      const captured = await this.captureUsageCredential(realmId, acc);
+      signal.throwIfAborted();
+      const current = this.repository.getRealm(realmId);
+      if (current?.active_account_id !== acc.id || current.auth_epoch !== state.auth_epoch || current.pending_operation_id)
+        throw new AccountServiceError("account_identity_changed");
+      if (!this.authHost.isDomainLockHeld(realmId)) throw new AccountServiceError("domain_lock_lost");
+      const observedAt = this.clock.toISOString();
+      this.repository.transaction(() => {
+        this.saveCapture(realmId, acc.id, captured);
+        const latest = this.repository.getAccount(realmId, acc.id)!;
+        for (const pool of pools) {
+          this.repository.saveQuotaSnapshot({
+            id: randomUUID(), realm_id: realmId, account_id: acc.id, auth_epoch: current.auth_epoch,
+            pool_id: pool.pool_id, model_ids: pool.model_ids, plan_tier: observation.plan_tier,
+            source: "official_cli_usage", cli_version: observation.cli_version, parser_revision: 1,
+            executable_fingerprint: observation.executable_fingerprint, capability_verified: true,
+            observed_at: observedAt, windows: pool.windows,
+          });
+        }
+        const observedState = pools.every(pool => pool.windows.some(window => window.remaining_fraction === 0))
+          ? "waiting_quota" : "ready";
+        if (latest.state === "disabled") latest.state_before_disabled = observedState;
+        else latest.state = observedState;
+        latest.enrollment_completed_at ??= observedAt;
+        latest.auth.last_authenticated_request_at = observedAt;
+        latest.auth.quota_verification_pending = undefined;
+        latest.auth.last_auth_error = undefined;
+        latest.auth.last_local_auth_failure_revision = undefined;
+        this.repository.saveAccount(latest);
+        current.active_secret_ref = captured.secret_ref;
+        if (["idle", "blocked"].includes(current.phase) && current.last_error === "external_change") {
+          current.phase = "idle";
+          current.last_error = undefined;
+        } else if (current.phase === "idle" && current.last_error === "auth_host_capability_unavailable") {
+          current.last_error = undefined;
+        }
+        current.revision++;
+        this.repository.saveRealm(current);
+      });
+    } catch (error) {
+      if (this.retainUnconfirmedProbe(realmId, error, release)) release = undefined;
+      throw error;
+    } finally {
+      await release?.().catch(() => {});
     }
   }
 
@@ -1699,6 +1768,7 @@ export class AgyAccountService {
       realm.control_generation !== input.expectedControlGeneration
     )
       throw new AccountServiceError("control_generation_conflict");
+    this.quotaRefreshes.get(input.realmId)?.abort.abort();
     realm.service_state = "stopping";
     realm.desired_enabled = false;
     realm.control_generation++;
@@ -2482,7 +2552,7 @@ export class AgyAccountService {
           this.repository.saveRealm(current);
         }
       }
-    }, "background");
+    });
   }
 
   // 手动操作
@@ -2491,20 +2561,16 @@ export class AgyAccountService {
   ): Promise<OperationReceipt> {
     if (input.required_pool_ids !== undefined)
       throw new AccountServiceError("client_pool_forbidden", 400);
-    const importsCurrent = input.kind === "enroll" && input.mode === "capture_current";
     const result = await this.acceptOperation(input);
     if (input.kind === "cancel") {
       const op = this.repository.getOperation(result.operation_id);
       if (op) return { operation_id: op.operation_id, revision: op.revision, phase: op.phase };
     }
-    if (
-      ["switch", "delete", "reauth", "probe"].includes(input.kind) &&
-      result.phase === "queued"
-    ) {
+    if (result.phase === "queued" && this.repository.getRealm(input.realm_id)?.pending_operation_id === result.operation_id) {
+      this.quotaRefreshes.get(input.realm_id)?.abort.abort();
       this.backgroundProbeAbort?.abort();
+      this.triggerOperationImmediate(result.operation_id);
     }
-    if (importsCurrent && result.phase === "queued") this.backgroundProbeAbort?.abort();
-    if (result.phase === "queued") this.triggerOperationImmediate(result.operation_id);
     return result;
   }
 
@@ -2540,7 +2606,10 @@ export class AgyAccountService {
       }
       input = { ...input, quota_trigger: trigger };
     }
-    return this.acceptOperation(input, input);
+    const result = this.acceptOperation(input, input);
+    if (result.phase === "queued" && this.repository.getRealm(input.realm_id)?.pending_operation_id === result.operation_id)
+      this.quotaRefreshes.get(input.realm_id)?.abort.abort();
+    return result;
   }
 
   private demandWaitReference(demand: AgyPendingDemand): WorkflowWaitReference {
@@ -2719,6 +2788,8 @@ export class AgyAccountService {
             phase: cancelled.phase,
           };
         }
+        if (realm.last_error === "process_stop_unconfirmed")
+          throw new AccountServiceError("process_stop_unconfirmed");
         if (
           (input.kind === "reauth" ||
             (input.kind === "enroll" && input.mode !== "capture_current")) &&
@@ -2897,6 +2968,16 @@ export class AgyAccountService {
     await this.reconcileCategoryOccupancy();
     for (const realm of this.repository.listRealms()) {
       try {
+        const refresh = this.repository.getRecord<QuotaRefreshState>("agy_quota_refresh", realm.realm_id);
+        if (refresh?.status === "running" && !this.quotaRefreshes.has(realm.realm_id)) {
+          const interrupted = { ...refresh, status: "failed" as const,
+            error: "refresh_interrupted", phase: undefined, pending_account_ids: [], finished_at: this.clock.toISOString() };
+          this.writeQuotaRefreshState(realm.realm_id, interrupted);
+          this.saveQuotaRefreshAudit(realm.realm_id, interrupted, "quota_refresh_finished", {
+            status: interrupted.status, reason: interrupted.error, interrupted_phase: refresh.phase,
+            queued_at: interrupted.started_at, finished_at: interrupted.finished_at,
+          });
+        }
         if (realm.desired_enabled) {
           await this.start({
             realmId: realm.realm_id,
@@ -2952,6 +3033,9 @@ export class AgyAccountService {
       .filter(permit => permit.status === "issued" || permit.status === "started")
       .map(permit => permit.realm_id));
     for (const realmId of realms) {
+      // A quota read holds the account domain. Periodic permit reconciliation
+      // can sample the next tick without preempting every quota attempt.
+      if (this.activeQuotaAttemptRealm === realmId) continue;
       await this.coordinator.enqueue(async () => {
         let release: (() => Promise<void>) | undefined;
         try {
@@ -4173,15 +4257,19 @@ export class AgyAccountService {
     timeoutMs: number,
     signal?: AbortSignal,
     modelId?: string,
+    lifecycle?: Pick<import("./ports.js").AccountProbeOptions, "startupTimeoutMs" | "onProgress">,
   ): Promise<AccountProbeResult> {
     const before = await this.authHost.inspectActive(realmId);
+    signal?.throwIfAborted();
     const observed = await this.probe.probeUsage({
       account_id: account.id,
       credential_revision: account.credential_revision,
       model_id: modelId,
       timeoutMs,
       signal,
+      ...lifecycle,
     });
+    signal?.throwIfAborted();
     const after = await this.authHost.inspectActive(realmId);
     if (observed.timings) this.audit?.record({ realm_id: realmId, account_id: account.id,
       action: "quota_probe_timing", details: observed.timings });
@@ -4322,6 +4410,7 @@ export class AgyAccountService {
     this.closing = true;
     this.activeAbort?.abort();
     this.backgroundProbeAbort?.abort();
+    for (const refresh of this.quotaRefreshes.values()) refresh.abort.abort();
   }
 
   async close(): Promise<void> {
@@ -4340,6 +4429,7 @@ export class AgyAccountService {
       )
         throw new AccountServiceError("managed_processes_not_stopped");
     }
+    await Promise.allSettled([...this.quotaRefreshes.values()].map(refresh => refresh.pending));
     await this.coordinator.enqueue(async () => {});
     for (const realmId of this.ownedRealms) {
       const realm = this.repository.getRealm(realmId);

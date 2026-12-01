@@ -83,6 +83,8 @@ export interface AccountProbeOptions {
   force?: boolean;
   cwd?: string;
   timeoutMs?: number;
+  startupTimeoutMs?: number;
+  onProgress?: (phase: "started" | "exited" | "result") => void;
   signal?: AbortSignal;
   account_id?: string;
   credential_revision?: number;

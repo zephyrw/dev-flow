@@ -21,6 +21,7 @@ export interface ProcessSpec {
   cwd: string;
   env: Record<string, string>;
   timeout_ms: number;
+  startup_timeout_ms?: number;
   deadline_at?: number;
   stdin?: string;
   interactive?: boolean;
@@ -33,7 +34,7 @@ export interface ProcessSpec {
     permit_id: string;
   };
 }
-export type ProcessStopReason = "timeout" | "manual" | "account_switch";
+export type ProcessStopReason = "timeout" | "startup_timeout" | "manual" | "account_switch";
 export interface ProcessStopOptions {
   expectedPid?: number;
   checkNotStarted?: boolean;
@@ -439,14 +440,17 @@ export class ProcessManager {
       rejectDone(error as Error);
       return events;
     }
-    const timeout =
-      spec.deadline_at !== undefined
-        ? Math.max(0, spec.deadline_at - Date.now())
-        : spec.timeout_ms;
-    if (spec.deadline_at !== undefined || timeout > 0)
-      timer = setTimeout(() => {
-        void events.stop("timeout").catch(() => {});
-      }, timeout);
+    const armTimeout = (ms: number, reason: ProcessStopReason) => {
+      clearTimeout(timer);
+      const remaining = spec.deadline_at === undefined ? undefined : Math.max(0, spec.deadline_at - Date.now());
+      const timeout = remaining === undefined ? ms : ms > 0 ? Math.min(ms, remaining) : remaining;
+      if (remaining !== undefined || timeout > 0) {
+        timer = setTimeout(() => { void events.stop(reason).catch(() => {}); }, timeout);
+      }
+    };
+    const separateStartupTimeout = spec.startup_timeout_ms !== undefined;
+    if (separateStartupTimeout) armTimeout(spec.startup_timeout_ms!, "startup_timeout");
+    else armTimeout(spec.deadline_at === undefined ? spec.timeout_ms : 0, "timeout");
     void (async () => {
       try {
         native = await getNativeAsync();
@@ -477,6 +481,7 @@ export class ProcessManager {
             launchIssued = true;
             interactive.resume();
             started = true;
+            if (separateStartupTimeout) armTimeout(spec.timeout_ms, "timeout");
             resolveReady();
             const win = native;
             poll = setInterval(() => {
@@ -533,9 +538,11 @@ export class ProcessManager {
               : new Error("RUNNER_DISCONNECTED"),
           );
         });
-        startupTimer = setTimeout(() => {
-          void finish(-1, undefined, new Error("RUNNER_START_TIMEOUT"));
-        }, 30000);
+        if (!separateStartupTimeout) {
+          startupTimer = setTimeout(() => {
+            void finish(-1, undefined, new Error("RUNNER_START_TIMEOUT"));
+          }, 30000);
+        }
         let armed = false;
         child.on("message", (value) => {
           if (finished || finishing) return;
@@ -590,6 +597,7 @@ export class ProcessManager {
               notify({ status: "running", confirmed: false });
               started = true;
               clearTimeout(startupTimer);
+              if (separateStartupTimeout) armTimeout(spec.timeout_ms, "timeout");
               resolveReady();
               if (spec.stdin) child!.stdin!.write(spec.stdin);
               if (!spec.keep_stdin_open) child!.stdin!.end();

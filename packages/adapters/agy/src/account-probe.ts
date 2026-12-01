@@ -2,6 +2,7 @@ import { hasDualQuotaWindows, hasRequiredQuotaWindows } from "../../../agy-accou
 import { resolve } from "node:path";
 import type {
   AccountProbePort,
+  AccountProbeOptions,
   AccountProbeResult,
 } from "../../../agy-accounts/src/ports.js";
 import { isRetryableModelTransportFailure } from "../../../contracts/src/runtime-failure.js";
@@ -34,6 +35,9 @@ export interface AuxiliaryProbeRunner {
     args: string[];
     lease: any;
     timeoutMs?: number;
+    startupTimeoutMs?: number;
+    onStarted?: () => void;
+    onExited?: () => void;
     signal?: AbortSignal;
   }): Promise<{ code: number | null; stdout: string; stderr: string; termination_reason?: string }>;
 }
@@ -113,15 +117,7 @@ export function parseModelAccessOutput(
   return { success: true };
 }
 
-type ProbeOptions = {
-  force?: boolean;
-  cwd?: string;
-  timeoutMs?: number;
-  signal?: AbortSignal;
-  account_id?: string;
-  credential_revision?: number;
-  model_id?: string;
-};
+type ProbeOptions = AccountProbeOptions;
 type ModelAccessFlight = {
   key: string;
   controller: AbortController;
@@ -239,6 +235,7 @@ export class AgyAccountProbe implements AccountProbePort {
       options.account_id,
       options.credential_revision,
       fingerprint,
+      options.startupTimeoutMs !== undefined,
     ]);
     // Different identity requests must not share a result or run concurrently.
     if (this.inFlight) {
@@ -247,16 +244,20 @@ export class AgyAccountProbe implements AccountProbePort {
       return this.inFlight.promise;
     }
     const budget = Math.max(1000, options.timeoutMs ?? 35000);
-    const timeoutMs = Math.min(budget, budget + 5000 - (Date.now() - started));
+    const timeoutMs = options.startupTimeoutMs === undefined
+      ? Math.min(budget, budget + 5000 - (Date.now() - started)) : budget;
     if (timeoutMs < 1000) throw Object.assign(new Error("agy_usage_prepare_timeout"), { code: "agy_usage_prepare_timeout" });
+    const printTimeoutMs = options.startupTimeoutMs === undefined ? timeoutMs - 1000 : timeoutMs;
     const prepared = Date.now();
     const promise = this.execute(
-      ["-p", "/usage", "--output-format", "text", "--print-timeout", `${Math.max(1, Math.floor((timeoutMs - 1000) / 1000))}s`],
+      ["-p", "/usage", "--output-format", "text", "--print-timeout", `${Math.max(1, Math.floor(printTimeoutMs / 1000))}s`],
       { ...options, timeoutMs },
       executable,
     )
       .then((result) => {
         const received = Date.now();
+        if (result.termination_reason === "startup_timeout")
+          throw Object.assign(new Error("probe_startup_timeout"), { code: "probe_startup_timeout" });
         if (result.termination_reason === "timeout" || hasAgyPrintTimeout(result.stderr))
           throw Object.assign(new Error("probe_timeout"), { code: "probe_timeout" });
         if (result.code !== 0) {
@@ -286,6 +287,7 @@ export class AgyAccountProbe implements AccountProbePort {
               },
             ];
         const valid = pools.length > 0 && pools.some((pool) => pool.capability_verified);
+        if (valid) options.onProgress?.("result");
         return {
           email: parsed.email,
           plan_tier: parsed.plan_tier,
@@ -474,13 +476,15 @@ export class AgyAccountProbe implements AccountProbePort {
       realm_id: "default-agy-realm",
       job_id: `probe_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
       created_at: Date.now(),
-      expires_at: Date.now() + hostTimeoutMs,
+      expires_at: Date.now() + hostTimeoutMs + (options.startupTimeoutMs ?? 0),
     };
     const res = await this.runner.runAuxiliaryProbe({
       executable: resolve(executable.resolvedPath!),
       args,
       lease,
       timeoutMs: hostTimeoutMs,
+      ...(options.startupTimeoutMs === undefined ? {} : { startupTimeoutMs: options.startupTimeoutMs }),
+      ...(options.onProgress ? { onStarted: () => options.onProgress!("started"), onExited: () => options.onProgress!("exited") } : {}),
       signal: options.signal,
     });
     options.signal?.throwIfAborted();

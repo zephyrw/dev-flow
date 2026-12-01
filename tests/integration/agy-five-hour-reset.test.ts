@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -96,6 +96,7 @@ describe("persisted five-hour reset and failed refresh", () => {
     let attempts = 0;
     fixture.probe.probeUsage = async options => {
       expect(fixture.service.getQuotaRefresh()?.status).toBe("running");
+      expect(options).toMatchObject({ timeoutMs: 120_000, startupTimeoutMs: 30_000 });
       if (++attempts === 1) throw new Error(reason);
       return probe(options);
     };
@@ -106,21 +107,70 @@ describe("persisted five-hour reset and failed refresh", () => {
     expect(view.refresh_errors).toEqual([]);
     expect(fixture.service.getQuotaRefresh()).toMatchObject({ id: refresh && "id" in refresh ? refresh.id : undefined, status: "succeeded" });
     expect(fixture.repository.getQuotaSnapshot(realmId, "a", "fixture-pool")?.id).not.toBe(before?.id);
-    expect(fixture.repository.listAudits(realmId, 1)[0]).toMatchObject({
+    expect(fixture.repository.listAudits(realmId).find(audit => audit.action === "quota_refresh_attempt_failed")).toMatchObject({
       action: "quota_refresh_attempt_failed", account_id: "a", details: { attempt: 1, reason },
     });
   });
 
-  it("stops after the second transient failure and retains the last observation", async () => {
+  it("stops after three transient failures and retains the last observation", async () => {
     const realmId = "default-agy-realm";
     const before = fixture.repository.listQuotaSnapshots(realmId, "a");
     let attempts = 0;
     fixture.probe.probeUsage = async () => { attempts++; throw new Error("network_error"); };
     const view = await fixture.service.syncAndRefreshQuotas(realmId);
-    expect(attempts).toBe(2);
+    expect(attempts).toBe(3);
     expect(view.refresh_errors).toEqual([{ account_id: "a", error: "network_error" }]);
     expect(fixture.service.getQuotaRefresh()?.status).toBe("failed");
     expect(fixture.repository.listQuotaSnapshots(realmId, "a")).toEqual(before);
+  });
+
+  it("keeps one request through two different transient failures and records the outcome", async () => {
+    const realmId = "default-agy-realm";
+    const original = fixture.probe.probeUsage;
+    let calls = 0;
+    fixture.probe.probeUsage = async options => {
+      if (++calls === 1) throw new Error("probe_startup_timeout");
+      options?.onProgress?.("started");
+      options?.onProgress?.("exited");
+      if (calls === 2) throw new Error("probe_timeout");
+      options?.onProgress?.("result");
+      return original(options);
+    };
+    const request = fixture.service.requestQuotaRefresh(realmId, true);
+    await vi.waitFor(() => expect(fixture.service.getQuotaRefresh()).toMatchObject({ phase: "retrying" }));
+    expect(fixture.service.requestQuotaRefresh(realmId, true)).toMatchObject({ id: request && "id" in request ? request.id : undefined });
+    await fixture.service.syncAndRefreshQuotas(realmId);
+    expect(calls).toBe(3);
+    expect(fixture.repository.listAudits(realmId, 1)[0]).toMatchObject({ action: "quota_refresh_finished", details: {
+      refresh_id: request && "id" in request ? request.id : undefined, status: "succeeded", attempts: [
+        { outcome: "failed", reason: "probe_startup_timeout" },
+        { outcome: "failed", reason: "probe_timeout", process_started_at: expect.any(String) },
+        { outcome: "succeeded", result_received_at: expect.any(String), process_exited_at: expect.any(String) },
+      ],
+    } });
+  });
+
+  it("bounds the entire request even when a probe has not returned", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const realmId = "default-agy-realm";
+    const previous = fixture.repository.listQuotaSnapshots(realmId, "a");
+    let ready!: () => void;
+    const started = new Promise<void>(resolve => { ready = resolve; });
+    fixture.probe.probeUsage = options => new Promise((_resolve, reject) => {
+      const signal = options!.signal!;
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+      ready();
+    });
+    try {
+      const result = expect(fixture.service.syncAndRefreshQuotas(realmId)).rejects.toMatchObject({ code: "quota_refresh_timeout" });
+      await started;
+      await vi.advanceTimersByTimeAsync(180_000);
+      await result;
+      expect(fixture.service.getQuotaRefresh()).toMatchObject({ status: "failed", error: "quota_refresh_timeout" });
+      expect(fixture.repository.listQuotaSnapshots(realmId, "a")).toEqual(previous);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("does not retry under another desktop login or replace the previous quota", async () => {

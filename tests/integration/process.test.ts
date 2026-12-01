@@ -113,6 +113,42 @@ it("optional cleanup hooks finish before completion and retain the tool exit cod
   }
 }, 45000);
 
+it("gives a slow runner startup a separate budget before arming the tool deadline", async () => {
+  const s = setup();
+  let delayed = false;
+  const manager = new ProcessManager((_spec, event) => {
+    const identity = event.identity as { launcher_pid?: number };
+    if (event.status === "starting" && identity.launcher_pid && !delayed) {
+      delayed = true;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1600);
+    }
+  });
+  try {
+    const proc = manager.start({ id: "split-startup-budget", executable: process.execPath,
+      args: ["-e", "process.exit(0)"], cwd: s.root, env: {}, startup_timeout_ms: 10_000, timeout_ms: 1500 });
+    expect(await proc.completion).toEqual({ code: 0 });
+    expect(delayed).toBe(true);
+    expect(await manager.observe(proc.id)).toMatchObject({ state: "confirmed_exited" });
+  } finally {
+    await manager.close();
+    s.store.close();
+  }
+}, 25000);
+
+it("reports expiry before the runner starts as a startup timeout", async () => {
+  const s = setup(), manager = new ProcessManager();
+  try {
+    const proc = manager.start({ id: "runner-startup-timeout", executable: process.execPath,
+      args: ["-e", "process.exit(0)"], cwd: s.root, env: {}, startup_timeout_ms: 1, timeout_ms: 120_000 });
+    await expect(proc.ready).rejects.toThrow();
+    expect(await proc.completion).toMatchObject({ termination_reason: "startup_timeout" });
+    expect(await manager.observe(proc.id)).toMatchObject({ state: "confirmed_exited" });
+  } finally {
+    await manager.close();
+    s.store.close();
+  }
+}, 25000);
+
 it("an optional cleanup hook failure refuses successful completion", async () => {
   const lifecycle: Record<string, unknown>[] = [];
   const s = setup(), manager = new ProcessManager((_spec, event) => lifecycle.push(event));

@@ -8,6 +8,7 @@ import React, {
 } from "react";
 import "./agy-accounts.css";
 import {
+  formatQuotaWindow,
   formatSnapshotQuotaWindow,
   formatAccountStateLabel,
 } from "../../../../packages/presentation/src/agy-accounts.js";
@@ -72,6 +73,7 @@ interface AccountView {
 interface ManagementSnapshot extends AccountView {
   service: ServiceView;
   refresh: { status: "running" | "succeeded" | "failed" | "cancelled"; account_id?: string;
+    phase?: "queued" | "starting" | "querying" | "retrying";
     pending_account_ids?: string[];
     refresh_errors?: Array<{ account_id: string; error?: string }>; error?: string } | null;
 }
@@ -186,10 +188,12 @@ function CompactQuotaBar({
   snapshot,
   kind,
   now,
+  retainObservation = false,
 }: {
   snapshot: AccountView["snapshots"][number] | undefined;
   kind: AgyQuotaSnapshot["windows"][number]["kind"];
   now: number;
+  retainObservation?: boolean;
 }) {
   const window = snapshot?.windows.find(
     (w) =>
@@ -203,7 +207,7 @@ function CompactQuotaBar({
       </span>
     );
   }
-  const value = formatSnapshotQuotaWindow(snapshot, kind, now);
+  const value = retainObservation ? formatQuotaWindow(window, now, false) : formatSnapshotQuotaWindow(snapshot, kind, now);
   const percent = value.fraction !== null ? Math.round(value.fraction * 100) : null;
   const quotaTooltip = value.resetText !== "—"
     ? `${value.label}：${value.percentageText}，${value.resetText}`
@@ -349,6 +353,8 @@ export const AgyAccountsPanel = forwardRef<
         setRefreshing(running);
         setQuotaWarning(next.refresh?.status === "failed" && !next.refresh.refresh_errors?.length
           ? next.refresh.error === "operation_in_progress" ? "账号操作收尾后才能刷新额度"
+          : next.refresh.error === "quota_refresh_timeout" ? "额度刷新已超时，仍显示上次实测结果"
+          : next.refresh.error === "process_stop_unconfirmed" ? "额度探测进程退出待确认，仍显示上次实测结果"
           : "当前账号额度刷新失败，已保留上次查询结果" : "");
         setServiceFresh(true); setReadErrors({ accounts: "", service: "" });
       } catch {
@@ -977,6 +983,12 @@ export const AgyAccountsPanel = forwardRef<
                   s.pool_id.toLowerCase().includes("claude") ||
                   s.pool_id.toLowerCase().includes("gpt"),
               );
+              const retainedObservation = [geminiSnapshot?.observed_at, otherSnapshot?.observed_at]
+                .map(parseTimeMs).filter((time): time is number => time !== null);
+              const lastObservation = retainedObservation.length
+                ? new Date(Math.min(...retainedObservation)).toLocaleString("zh-CN", { hour12: false }) : undefined;
+              const refreshPhase = view?.refresh?.account_id === account.id ? view.refresh.phase : undefined;
+              const retainObservation = isActive && (isAccountRefreshing || Boolean(quotaError) || isAccountUnupdated);
               const needsStatusBadge =
                 account.saved_credential_status === "unverified" ||
                 account.saved_credential_status === "needs_update" ||
@@ -1033,13 +1045,23 @@ export const AgyAccountsPanel = forwardRef<
                       )}
                     </div>
 
+                    {isActive && isAccountRefreshing && (
+                      <span className="agy-no-quota" role="status">
+                        {refreshPhase === "retrying" ? "额度查询暂时失败，正在重试"
+                          : refreshPhase === "queued" ? "等待查询额度"
+                          : refreshPhase === "starting" ? "正在启动 AGY 额度查询"
+                          : "正在查询额度"}
+                        {lastObservation && ` · 上次实测 ${lastObservation}`}
+                      </span>
+                    )}
                     {!isAccountRefreshing && (quotaError || isAccountUnupdated) && (
                       <span className="agy-no-quota" role="status">
                         {quotaError === "account_identity_in_use"
                           ? "等待 AGY 空闲后核验（本次额度未更新）"
                           : quotaError === "authentication_required"
                             ? "DevFlow 额度查询凭据需更新（本次额度未更新）"
-                            : "本次额度未更新，已恢复显示上次实测结果"}
+                            : "本次额度未更新"}
+                        {lastObservation && ` · 上次实测 ${lastObservation}`}
                       </span>
                     )}
                     <div className="agy-account-quotas-dual">
@@ -1047,7 +1069,7 @@ export const AgyAccountsPanel = forwardRef<
                       <div className="agy-quota-group" data-category="gemini">
                         <span className="agy-quota-group-label gemini">Gemini 额度</span>
                         <div className="agy-quota-bars">
-                          {isAccountRefreshing ? (
+                          {isAccountRefreshing && (!isActive || !geminiSnapshot) ? (
                             <div className="agy-quota-loading-line" aria-label="正在更新 Gemini 额度">
                               <span className="agy-quota-skeleton wide" />
                               <span className="agy-quota-skeleton short" />
@@ -1055,8 +1077,8 @@ export const AgyAccountsPanel = forwardRef<
                             </div>
                           ) : geminiSnapshot ? (
                             <>
-                              <CompactQuotaBar snapshot={geminiSnapshot} kind="weekly" now={now} />
-                              <CompactQuotaBar snapshot={geminiSnapshot} kind="five_hour" now={now} />
+                              <CompactQuotaBar snapshot={geminiSnapshot} kind="weekly" now={now} retainObservation={retainObservation} />
+                              <CompactQuotaBar snapshot={geminiSnapshot} kind="five_hour" now={now} retainObservation={retainObservation} />
                             </>
                           ) : (
                             <span className="agy-no-quota">待实测/不可用</span>
@@ -1068,7 +1090,7 @@ export const AgyAccountsPanel = forwardRef<
                       <div className="agy-quota-group" data-category="other">
                         <span className="agy-quota-group-label other">Claude / GPT 额度</span>
                         <div className="agy-quota-bars">
-                          {isAccountRefreshing ? (
+                          {isAccountRefreshing && (!isActive || !otherSnapshot) ? (
                             <div className="agy-quota-loading-line" aria-label="正在更新 Claude / GPT 额度">
                               <span className="agy-quota-skeleton wide" />
                               <span className="agy-quota-skeleton short" />
@@ -1076,8 +1098,8 @@ export const AgyAccountsPanel = forwardRef<
                             </div>
                           ) : otherSnapshot ? (
                             <>
-                              <CompactQuotaBar snapshot={otherSnapshot} kind="weekly" now={now} />
-                              <CompactQuotaBar snapshot={otherSnapshot} kind="five_hour" now={now} />
+                              <CompactQuotaBar snapshot={otherSnapshot} kind="weekly" now={now} retainObservation={retainObservation} />
+                              <CompactQuotaBar snapshot={otherSnapshot} kind="five_hour" now={now} retainObservation={retainObservation} />
                             </>
                           ) : (
                             <span className="agy-no-quota">待实测/不可用</span>

@@ -27,11 +27,11 @@ const initialNowIso = new Date(initialNow).toISOString();
 
 let scenario = false;
 let failedQuotaAccount: string | null = null;
-let failNextQuotaProbe = false;
+let quotaProbeFailures = 0;
 const originalProbe = fixture.probe.probeUsage;
 fixture.probe.probeUsage = async (...args) => {
-  if (failNextQuotaProbe) {
-    failNextQuotaProbe = false;
+  if (quotaProbeFailures > 0) {
+    quotaProbeFailures--;
     throw new Error("probe_timeout");
   }
   if (fixture.active() === failedQuotaAccount) throw new Error("official_usage_probe_failed");
@@ -156,8 +156,8 @@ app.get("/api/account-fixture/facts", async () => ({
   active: fixture.active(),
   probe_calls: fixture.probeCalls(),
 }));
-app.post("/api/account-fixture/fail-next-quota-probe", async () => {
-  failNextQuotaProbe = true;
+app.post("/api/account-fixture/fail-next-quota-probes", async () => {
+  quotaProbeFailures = 2;
   return { ok: true };
 });
 app.route({
@@ -166,7 +166,7 @@ app.route({
   handler: async () => {
     scenario = true;
     failedQuotaAccount = null;
-    failNextQuotaProbe = false;
+    quotaProbeFailures = 0;
     const realmId = "default-agy-realm";
     const now = Date.now();
     const pastReset = new Date(now - 3600_000).toISOString();

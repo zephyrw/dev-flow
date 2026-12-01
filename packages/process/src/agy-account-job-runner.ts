@@ -20,6 +20,9 @@ export interface AuxJobOptions {
   args: string[];
   lease: AgyAuxiliaryLease;
   timeoutMs?: number;
+  startupTimeoutMs?: number;
+  onStarted?: () => void;
+  onExited?: () => void;
   signal?: AbortSignal;
 }
 export class AgyAccountJobRunner
@@ -36,6 +39,7 @@ export class AgyAccountJobRunner
     timeoutMs: number,
     signal?: AbortSignal,
     keepAliveOnDetach = false,
+    startupTimeoutMs?: number,
   ) {
     signal?.throwIfAborted();
     const cwd = await mkdtemp(
@@ -52,6 +56,7 @@ export class AgyAccountJobRunner
         // Use a manual code prompt if auth fails, while keeping the local keyring.
         env: interactive ? {} : { ANTIGRAVITY_REMOTE_OOB_AUTH: "1" },
         timeout_ms: timeoutMs,
+        ...(startupTimeoutMs !== undefined ? { startup_timeout_ms: startupTimeoutMs } : {}),
         interactive,
         ...(keepAliveOnDetach ? { keep_alive_on_detach: true } : {}),
       });
@@ -129,7 +134,13 @@ export class AgyAccountJobRunner
       false,
       options.timeoutMs ?? 30000,
       options.signal,
+      false,
+      options.startupTimeoutMs,
     );
+    if (options.onStarted) void process.ready.then(options.onStarted).catch(() => {});
+    if (options.onExited) void process.completion.finally(async () => {
+      if ((await this.processes.observe(process.id)).state === "confirmed_exited") options.onExited?.();
+    }).catch(() => {});
     const stdout: Buffer[] = [],
       stderr: Buffer[] = [];
     let size = 0,

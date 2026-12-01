@@ -618,30 +618,65 @@ describe("AGY durable safety boundary", () => {
     expect(f.state.active).toBe("saved_A");
   });
 
-  it.each(["A"])("preserves a switch accepted during the %s quota refresh", async (probingAccount) => {
-    const f = await fixture(); await f.service.start({ realmId, requestId: "start" });
-    let entered!: () => void, finish!: () => void;
-    const ready = new Promise<void>(resolve => { entered = resolve; });
-    const gate = new Promise<void>(resolve => { finish = resolve; });
+  it.each(["manual", "workflow"])("lets a %s switch interrupt a 120-second quota query", async (mode) => {
+    const f = await fixture();
+    if (mode === "workflow") {
+      const current = f.repo.getQuotaSnapshot(realmId, "A", pool)!;
+      f.repo.saveQuotaSnapshot({ ...current, windows: windows(0, 0) });
+      f.service.registerConsumer({
+        listOccupancy: async () => [],
+        prepareSwitch: async () => ({ savedRef: {} }),
+        quiesce: async () => {},
+        confirmStopped: async () => true,
+        onAccountCommitted: async () => {},
+      });
+    }
+    await f.service.start({ realmId, requestId: "start" });
+    const previousQuota = f.repo.getQuotaSnapshot(realmId, "A", pool);
+    let notifyStarted!: () => void, confirmExit!: () => void;
+    const started = new Promise<void>(resolve => { notifyStarted = resolve; });
+    const exit = new Promise<void>(resolve => { confirmExit = resolve; });
     const usage = f.probe.probeUsage;
-    let blocked = false;
-    f.probe.probeUsage = async (...args) => {
-      if (!blocked && f.state.active === `saved_${probingAccount}`) {
-        blocked = true; entered(); await gate;
+    let cancelled = false;
+    f.probe.probeUsage = async options => {
+      if (!options?.startupTimeoutMs) {
+        expect(options?.timeoutMs).not.toBe(120_000);
+        return usage(options);
       }
-      return usage(...args);
+      expect(options.timeoutMs).toBe(120_000);
+      const signal = options.signal!;
+      signal.addEventListener("abort", () => { cancelled = true; }, { once: true });
+      options.onProgress?.("started");
+      notifyStarted();
+      await exit;
+      signal.throwIfAborted();
+      return usage(options);
     };
     const refreshing = f.service.syncAndRefreshQuotas(realmId);
-    await ready;
-    const receipt = await f.service.requestOperation({ realm_id: realmId, request_id: "during-refresh", kind: "switch", selection: { mode: "explicit", account_id: "B" } });
-    expect(f.repo.getRealm(realmId)?.pending_operation_id).toBe(receipt.operation_id);
-    finish(); await refreshing;
-    f.service.getPresentation(realmId); // The panel's normal polling used to cancel the lost request.
-    expect(f.repo.getRealm(realmId)?.pending_operation_id).toBe(receipt.operation_id);
-    expect(f.repo.getOperation(receipt.operation_id)?.phase).toBe("queued");
+    let receipt: Awaited<ReturnType<AgyAccountService["requestOperation"]>> | undefined;
+    try {
+      await started;
+      expect(f.service.getQuotaRefresh(realmId)?.phase).toBe("querying");
+      const input = { realm_id: realmId, request_id: "during-refresh", kind: "switch" as const };
+      const requesting = mode === "manual"
+        ? f.service.requestOperation({ ...input, selection: { mode: "explicit", account_id: "B" } })
+        : f.service.requestWorkflowOperation({ ...input, selection: { mode: "auto" },
+          trigger: "workflow_quota", source_event_key: "quota-switch-during-refresh", expected_epoch: 1,
+          quota_window: "weekly", model_id: model, required_pool_ids: [pool], required_model_ids: [model] });
+      void requesting.then(result => { receipt = result; }, () => {});
+      await vi.waitFor(() => expect(cancelled && Boolean(receipt)).toBe(true), { timeout: 1500 });
+      receipt = await requesting;
+      expect(f.repo.getRealm(realmId)?.pending_operation_id).toBe(receipt.operation_id);
+      expect(f.state.writes).toEqual([]);
+    } finally {
+      confirmExit();
+      await refreshing;
+    }
     await f.service.tick(now);
-    expect(f.repo.getOperation(receipt.operation_id)?.phase).toBe("completed");
+    await vi.waitFor(() => expect(f.repo.getOperation(receipt!.operation_id)?.phase).toBe("completed"));
     expect(f.state.active).toBe("saved_B");
+    expect(f.service.getQuotaRefresh()?.status).toBe("cancelled");
+    expect(f.repo.getQuotaSnapshot(realmId, "A", pool)).toEqual(previousQuota);
   });
 
   it("does not erase a switch accepted while syncing refreshed native credentials", async () => {

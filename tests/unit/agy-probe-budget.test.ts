@@ -9,6 +9,15 @@ it("honors the caller's 10 second quota budget at both CLI and process host boun
   expect(result.pools[0]).toMatchObject({ pool_id: "Gemini 4 Argon", capability_verified: true, windows: [{ kind: "weekly", remaining_fraction: .99 }] });
 });
 
+it("gives account refresh its own 120-second query and separate startup budget", async () => {
+  const run = vi.fn(async () => ({ code: -1, stdout: "", stderr: "", termination_reason: "startup_timeout" }));
+  const probe = new AgyAccountProbe("C:/fixture/agy.exe", createVerifiedUsageAdapter("fixture"), { runAuxiliaryProbe: run });
+  await expect(probe.probeUsage({ timeoutMs: 120_000, startupTimeoutMs: 30_000 }))
+    .rejects.toMatchObject({ code: "probe_startup_timeout" });
+  expect(run).toHaveBeenCalledWith(expect.objectContaining({ timeoutMs: 120_000, startupTimeoutMs: 30_000,
+    args: expect.arrayContaining(["--print-timeout", "120s"]) }));
+});
+
 it("forces a real model check after an auth failure and discards the previous positive cache", async () => {
   const output = [
     { event: "init", init: { model: "gemini-3.8-flash" } },
