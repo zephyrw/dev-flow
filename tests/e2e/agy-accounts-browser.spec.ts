@@ -120,6 +120,38 @@ test("当前账号额度连续超时后单击即可完成刷新，等待时保�
   await expect(refresh).toBeEnabled();
 });
 
+test("只返回 Gemini 时标注 Claude 和 GPT 上次实测额度", async ({ page }) => {
+  await fullPage(page);
+  const { active } = await (await page.request.get("/api/account-fixture/facts")).json();
+  const current = row(page, active);
+  const gemini = current.locator('[data-category="gemini"]');
+  const other = current.locator('[data-category="other"]');
+  const refresh = current.getByRole("button", { name: "刷新", exact: true });
+  await expect(refresh).toBeEnabled();
+  await expect(other.locator(".agy-quota-num")).toHaveCount(2);
+  const previous = await other.locator(".agy-quota-num").allTextContents();
+  const omitted = await page.request.post("/api/account-fixture/omit-next-other-quota", {
+    headers: { origin: new URL(page.url()).origin, "sec-fetch-site": "same-origin" }, data: {},
+  });
+  expect(omitted.ok()).toBe(true);
+  await refresh.click();
+  await expect(other.getByRole("status")).toHaveText("本次未返回 · 上次实测");
+  await expect(other.locator(".agy-quota-num")).toHaveText(previous);
+  await expect(gemini.getByRole("status")).toHaveCount(0);
+  await expect(gemini.locator(".agy-quota-num")).toHaveCount(2);
+  await expect(current.getByText("本次额度未更新")).toHaveCount(0);
+  await expect(refresh).toBeEnabled();
+  const submitted = page.waitForResponse(response => response.url().endsWith("/api/agy-accounts/refresh") &&
+    response.request().postDataJSON()?.force === true);
+  await refresh.click();
+  const { id } = await (await submitted).json();
+  await expect.poll(async () => {
+    const response = await page.request.get("/api/agy-accounts/snapshot");
+    return (await response.json()).refresh;
+  }).toMatchObject({ id, status: "succeeded" });
+  await expect(other.getByRole("status")).toHaveCount(0);
+});
+
 test("混用任务显示首个归零额度及可操作的等待原因", async ({ page }) => {
   await page.route(snapshot, async route => {
     const response = await route.fetch(), body = await response.json();

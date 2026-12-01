@@ -72,7 +72,8 @@ interface AccountView {
 }
 interface ManagementSnapshot extends AccountView {
   service: ServiceView;
-  refresh: { status: "running" | "succeeded" | "failed" | "cancelled"; account_id?: string;
+  refresh: { status: "running" | "succeeded" | "partial" | "failed" | "cancelled"; account_id?: string;
+    auth_epoch?: number; finished_at?: string; unreturned_pool_ids?: string[];
     phase?: "queued" | "starting" | "querying" | "retrying";
     pending_account_ids?: string[];
     refresh_errors?: Array<{ account_id: string; error?: string }>; error?: string } | null;
@@ -343,7 +344,7 @@ export const AgyAccountsPanel = forwardRef<
           setProbingAccountIds((prev) => prev.filter((id) => id !== targetId));
           if (hasFailure) {
             setUnupdatedAccountIds((prev) => (prev.includes(targetId) ? prev : [...prev, targetId]));
-          } else if (next.refresh.status === "succeeded") {
+          } else if (next.refresh.status === "succeeded" || next.refresh.status === "partial") {
             setUnupdatedAccountIds((prev) => prev.filter((id) => id !== targetId));
           }
         }
@@ -989,6 +990,14 @@ export const AgyAccountsPanel = forwardRef<
                 ? new Date(Math.min(...retainedObservation)).toLocaleString("zh-CN", { hour12: false }) : undefined;
               const refreshPhase = view?.refresh?.account_id === account.id ? view.refresh.phase : undefined;
               const retainObservation = isActive && (isAccountRefreshing || Boolean(quotaError) || isAccountUnupdated);
+              const refresh = view?.refresh;
+              const refreshFinishedAt = parseTimeMs(refresh?.finished_at);
+              const isHistorical = (snapshot: (typeof accountSnapshots)[number] | undefined) =>
+                snapshot && refresh?.status === "partial" && refresh.account_id === account.id &&
+                refresh.auth_epoch === view?.realm?.auth_epoch && refreshFinishedAt !== null &&
+                Date.parse(snapshot.observed_at) <= refreshFinishedAt && refresh.unreturned_pool_ids?.includes(snapshot.pool_id);
+              const geminiHistorical = Boolean(isHistorical(geminiSnapshot));
+              const otherHistorical = Boolean(isHistorical(otherSnapshot));
               const needsStatusBadge =
                 account.saved_credential_status === "unverified" ||
                 account.saved_credential_status === "needs_update" ||
@@ -1077,8 +1086,9 @@ export const AgyAccountsPanel = forwardRef<
                             </div>
                           ) : geminiSnapshot ? (
                             <>
-                              <CompactQuotaBar snapshot={geminiSnapshot} kind="weekly" now={now} retainObservation={retainObservation} />
-                              <CompactQuotaBar snapshot={geminiSnapshot} kind="five_hour" now={now} retainObservation={retainObservation} />
+                              <CompactQuotaBar snapshot={geminiSnapshot} kind="weekly" now={now} retainObservation={retainObservation || geminiHistorical} />
+                              <CompactQuotaBar snapshot={geminiSnapshot} kind="five_hour" now={now} retainObservation={retainObservation || geminiHistorical} />
+                              {geminiHistorical && <span className="agy-no-quota" role="status">本次未返回 · 上次实测</span>}
                             </>
                           ) : (
                             <span className="agy-no-quota">待实测/不可用</span>
@@ -1098,8 +1108,9 @@ export const AgyAccountsPanel = forwardRef<
                             </div>
                           ) : otherSnapshot ? (
                             <>
-                              <CompactQuotaBar snapshot={otherSnapshot} kind="weekly" now={now} retainObservation={retainObservation} />
-                              <CompactQuotaBar snapshot={otherSnapshot} kind="five_hour" now={now} retainObservation={retainObservation} />
+                              <CompactQuotaBar snapshot={otherSnapshot} kind="weekly" now={now} retainObservation={retainObservation || otherHistorical} />
+                              <CompactQuotaBar snapshot={otherSnapshot} kind="five_hour" now={now} retainObservation={retainObservation || otherHistorical} />
+                              {otherHistorical && <span className="agy-no-quota" role="status">本次未返回 · 上次实测</span>}
                             </>
                           ) : (
                             <span className="agy-no-quota">待实测/不可用</span>

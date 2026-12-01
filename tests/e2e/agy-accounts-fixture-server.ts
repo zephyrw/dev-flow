@@ -28,6 +28,7 @@ const initialNowIso = new Date(initialNow).toISOString();
 let scenario = false;
 let failedQuotaAccount: string | null = null;
 let quotaProbeFailures = 0;
+let omitOtherQuotaOnce = false;
 const originalProbe = fixture.probe.probeUsage;
 fixture.probe.probeUsage = async (...args) => {
   if (quotaProbeFailures > 0) {
@@ -38,7 +39,9 @@ fixture.probe.probeUsage = async (...args) => {
   if (scenario) {
     const observed = await originalProbe(...args);
     const snapshot = fixture.repository.getQuotaSnapshot("default-agy-realm", fixture.active(), "Gemini Models");
-    const other = fixture.repository.getQuotaSnapshot("default-agy-realm", fixture.active(), "Claude and GPT models");
+    const other = omitOtherQuotaOnce ? undefined
+      : fixture.repository.getQuotaSnapshot("default-agy-realm", fixture.active(), "Claude and GPT models");
+    omitOtherQuotaOnce = false;
     const now = new Date().toISOString();
     const windows = (snapshot?.windows ?? observed.windows).map(window => ({ ...window, observed_at: now }));
     return { ...observed, windows, pools: [
@@ -160,6 +163,10 @@ app.post("/api/account-fixture/fail-next-quota-probes", async () => {
   quotaProbeFailures = 2;
   return { ok: true };
 });
+app.post("/api/account-fixture/omit-next-other-quota", async () => {
+  omitOtherQuotaOnce = true;
+  return { ok: true };
+});
 app.route({
   method: ["GET", "POST"],
   url: "/api/account-fixture/setup-quota-scenarios",
@@ -167,6 +174,7 @@ app.route({
     scenario = true;
     failedQuotaAccount = null;
     quotaProbeFailures = 0;
+    omitOtherQuotaOnce = false;
     const realmId = "default-agy-realm";
     const now = Date.now();
     const pastReset = new Date(now - 3600_000).toISOString();

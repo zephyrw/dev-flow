@@ -106,13 +106,13 @@ const QUOTA_REFRESH_TIMEOUT_MS = 180_000;
 const QUOTA_REFRESH_BACKOFF_MS = [1_000, 3_000];
 const RETRYABLE_QUOTA_REFRESH_ERRORS = new Set([
   "probe_startup_timeout", "probe_timeout", "network_error", "agy_usage_prepare_timeout",
-  "probe_identity_busy", "quota_response_unverified", "quota_response_incomplete",
+  "probe_identity_busy", "quota_response_unverified",
 ]);
 const QUOTA_AUTH_FAILURE = /^(?:authentication_required|invalid_grant|unauthenticated|auth_invalid|login_required|HTTP_401)$/i;
 
 type QuotaRefreshState = {
   id: string;
-  status: "running" | "succeeded" | "failed" | "cancelled";
+  status: "running" | "succeeded" | "partial" | "failed" | "cancelled";
   phase?: "queued" | "starting" | "querying" | "retrying";
   account_id?: string;
   auth_epoch?: number;
@@ -120,6 +120,7 @@ type QuotaRefreshState = {
   scope?: "active_only" | "all";
   started_at: string;
   finished_at?: string;
+  unreturned_pool_ids?: string[];
   error?: string;
   refresh_errors?: QuotaRefreshFailure[];
 };
@@ -130,11 +131,11 @@ type QuotaRefreshAttempt = {
   process_exited_at?: string;
   result_received_at?: string;
   finished_at?: string;
-  outcome?: "succeeded" | "failed" | "preempted" | "cancelled";
+  outcome?: "succeeded" | "partial" | "failed" | "preempted" | "cancelled";
   reason?: string;
 };
 type QuotaRefreshResult = ReturnType<AgyAccountService["getPresentation"]> & {
-  refresh_scope: "active_only"; refresh_errors: QuotaRefreshFailure[];
+  refresh_scope: "active_only"; refresh_errors: QuotaRefreshFailure[]; unreturned_pool_ids?: string[];
 };
 
 export interface AgyUsageRequest {
@@ -1108,7 +1109,7 @@ export class AgyAccountService {
     const saved = account ? this.repository.getAccount(realmId, account) : undefined;
     const snapshots = account ? this.repository.listQuotaSnapshots(realmId, account) : [];
     const recent = (at: string) => this.clock.now() - Date.parse(at) < 60_000;
-    const recentlyRefreshed = existingState?.status === "succeeded" &&
+    const recentlyRefreshed = (existingState?.status === "succeeded" || existingState?.status === "partial") &&
       existingState.account_id === account && existingState.auth_epoch === realm?.auth_epoch &&
       existingState.finished_at && recent(existingState.finished_at);
     if (!running && scope === "active_only" && !force && saved?.state !== "reauth_required" &&
@@ -1230,9 +1231,10 @@ export class AgyAccountService {
     const deadline = setTimeout(() => abort.abort(new AccountServiceError("quota_refresh_timeout")), QUOTA_REFRESH_TIMEOUT_MS);
     this.repository.putRecord("agy_quota_refresh", realmId, realmId, state);
     const pending = this.refreshActiveQuota(realmId, state, attempts, abort.signal).then(refreshErrors => {
-      state.status = refreshErrors.length ? "failed" : "succeeded";
+      state.status = refreshErrors.length ? "failed" : state.unreturned_pool_ids?.length ? "partial" : "succeeded";
       state.refresh_errors = refreshErrors;
-      return { ...this.getPresentation(realmId), refresh_scope: "active_only" as const, refresh_errors: refreshErrors };
+      return { ...this.getPresentation(realmId), refresh_scope: "active_only" as const, refresh_errors: refreshErrors,
+        unreturned_pool_ids: state.unreturned_pool_ids };
     }, error => {
       state.status = error?.name === "AbortError" ? "cancelled" : "failed";
       if (state.status === "cancelled")
@@ -1250,6 +1252,7 @@ export class AgyAccountService {
       if (this.quotaRefreshes.get(realmId)?.state === state) this.quotaRefreshes.delete(realmId);
       this.saveQuotaRefreshAudit(realmId, state, "quota_refresh_finished", {
         status: state.status, reason: state.error ?? state.refresh_errors?.[0]?.error,
+        unreturned_pool_ids: state.unreturned_pool_ids,
         queued_at: state.started_at, finished_at: state.finished_at, attempts,
       });
     });
@@ -1284,19 +1287,20 @@ export class AgyAccountService {
       const attemptSignal = AbortSignal.any([signal, preempted.signal]);
       let trace: QuotaRefreshAttempt | undefined;
       try {
-        await this.coordinator.enqueue(async () => {
+        const unreturnedPoolIds = await this.coordinator.enqueue(async () => {
           this.activeQuotaAttemptRealm = realmId;
           trace = { attempt, started_at: this.clock.toISOString() };
           attempts.push(trace);
           state.phase = "starting";
           this.writeQuotaRefreshState(realmId, state);
           try {
-            await this.observeActiveQuota(realmId, state, trace, attemptSignal);
+            return await this.observeActiveQuota(realmId, state, trace, attemptSignal);
           } finally {
             this.activeQuotaAttemptRealm = undefined;
           }
         }, "background", { signal, onPreempt: () => preempted.abort() });
-        if (trace) trace.outcome = "succeeded";
+        if (unreturnedPoolIds.length) state.unreturned_pool_ids = unreturnedPoolIds;
+        if (trace) trace.outcome = unreturnedPoolIds.length ? "partial" : "succeeded";
         return [];
       } catch (error) {
         const failure = error as { code?: string; message?: string };
@@ -1414,10 +1418,10 @@ export class AgyAccountService {
       const pools = observation.pools.filter(pool => isQuotaPoolVerified(observation, pool));
       if (!pools.length) throw new AccountServiceError("quota_response_unverified");
       const returned = new Set(pools.map(pool => pool.pool_id));
-      const expected = this.repository.listQuotaSnapshots(realmId, acc.id).filter(snapshot =>
-        snapshot.capability_verified && AGY_MODEL_POOL_IDS.includes(snapshot.pool_id) && !isArgonQuotaPool(snapshot.pool_id));
-      if (expected.some(snapshot => !returned.has(snapshot.pool_id)))
-        throw new AccountServiceError("quota_response_incomplete");
+      const unreturnedPoolIds = this.repository.listQuotaSnapshots(realmId, acc.id)
+        .filter(snapshot => snapshot.capability_verified && AGY_MODEL_POOL_IDS.includes(snapshot.pool_id) &&
+          !isArgonQuotaPool(snapshot.pool_id) && !returned.has(snapshot.pool_id))
+        .map(snapshot => snapshot.pool_id);
 
       const captured = await this.captureUsageCredential(realmId, acc);
       signal.throwIfAborted();
@@ -1438,7 +1442,7 @@ export class AgyAccountService {
             observed_at: observedAt, windows: pool.windows,
           });
         }
-        const observedState = pools.every(pool => pool.windows.some(window => window.remaining_fraction === 0))
+        const observedState = !unreturnedPoolIds.length && pools.every(pool => pool.windows.some(window => window.remaining_fraction === 0))
           ? "waiting_quota" : "ready";
         if (latest.state === "disabled") latest.state_before_disabled = observedState;
         else latest.state = observedState;
@@ -1458,6 +1462,7 @@ export class AgyAccountService {
         current.revision++;
         this.repository.saveRealm(current);
       });
+      return unreturnedPoolIds;
     } catch (error) {
       if (this.retainUnconfirmedProbe(realmId, error, release)) release = undefined;
       throw error;

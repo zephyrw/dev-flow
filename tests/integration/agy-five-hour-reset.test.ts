@@ -89,6 +89,42 @@ describe("persisted five-hour reset and failed refresh", () => {
     expect(fixture.active()).toBe("a");
   });
 
+  it("saves a verified Gemini response when Claude and GPT quota is absent", async () => {
+    const realmId = "default-agy-realm";
+    const prior = fixture.repository.getQuotaSnapshot(realmId, "a", "fixture-pool")!;
+    const gemini = { ...prior, id: "prior-gemini", pool_id: "Gemini Models", model_ids: ["gemini-*"] };
+    const oldObservation = new Date(Date.now() - 120_000).toISOString();
+    const other = { ...prior, id: "prior-other", pool_id: "Claude and GPT models", model_ids: ["claude-*", "gpt-*"],
+      observed_at: oldObservation, windows: prior.windows.map(window => ({ ...window, observed_at: oldObservation })) };
+    fixture.repository.retainQuotaPools(realmId, "a", []);
+    fixture.repository.saveQuotaSnapshot(gemini);
+    fixture.repository.saveQuotaSnapshot(other);
+    const original = fixture.probe.probeUsage;
+    let attempts = 0;
+    fixture.probe.probeUsage = async options => {
+      const observation = await original(options);
+      const pools = [{ pool_id: gemini.pool_id, model_ids: gemini.model_ids, windows: observation.windows }];
+      if (++attempts > 1) pools.push({ pool_id: other.pool_id, model_ids: other.model_ids, windows: observation.windows });
+      return { ...observation, pools };
+    };
+
+    const partial = await fixture.service.syncAndRefreshQuotas();
+    expect(attempts).toBe(1);
+    expect(partial).toMatchObject({ refresh_errors: [], unreturned_pool_ids: [other.pool_id] });
+    expect(fixture.service.getQuotaRefresh()).toMatchObject({
+      status: "partial", account_id: "a", unreturned_pool_ids: [other.pool_id],
+    });
+    expect(fixture.repository.getQuotaSnapshot(realmId, "a", gemini.pool_id)?.id).not.toBe(gemini.id);
+    expect(fixture.repository.getQuotaSnapshot(realmId, "a", other.pool_id)).toEqual(other);
+    expect(fixture.service.requestQuotaRefresh()).toMatchObject({ status: "fresh" });
+    expect(fixture.active()).toBe("a");
+
+    await fixture.service.syncAndRefreshQuotas();
+    expect(fixture.service.getQuotaRefresh()).toMatchObject({ status: "succeeded", refresh_errors: [] });
+    expect(fixture.service.getQuotaRefresh()?.unreturned_pool_ids).toBeUndefined();
+    expect(fixture.repository.getQuotaSnapshot(realmId, "a", other.pool_id)?.id).not.toBe(other.id);
+  });
+
   it.each(["probe_timeout", "network_error"])("recovers from %s within one active refresh", async reason => {
     const realmId = "default-agy-realm";
     const before = fixture.repository.getQuotaSnapshot(realmId, "a", "fixture-pool");
