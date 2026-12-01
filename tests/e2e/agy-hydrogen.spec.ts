@@ -161,7 +161,13 @@ test("A07 共用入口在支持账号下完整支持 Hydrogen 四档、默认 Hi
   await expect(reopenedSettings).not.toBeVisible();
 
   // 2. 新建任务入口继承并可提交 Gemini 4 Hydrogen Extra
+  const createDefaultsLoaded = page.waitForResponse((response) =>
+    new URL(response.url()).pathname === "/api/settings/model-defaults" &&
+    response.request().method() === "GET",
+  );
   await page.getByRole("button", { name: "+ 新建", exact: true }).click();
+  const createDefaults = await createDefaultsLoaded;
+  expect(createDefaults.ok(), await createDefaults.text()).toBe(true);
   const createModal = page.locator(".modal-backdrop").last();
   await createModal.getByRole("tab", { name: "规划", exact: true }).click();
   await expect(exactLabel(createModal, "工具")).toHaveValue("agy");
@@ -342,7 +348,7 @@ test("A07 群聊独立选择器在支持账号下选 Hydrogen 四档、默认 Hi
 
   const groupTitle = `Hydrogen 群聊验收-${Date.now()}`;
   await page.goto("/group-chat");
-  await page.getByRole("button", { name: "新建群聊" }).click();
+  await page.getByTitle("新建群聊", { exact: true }).click();
   await page.getByLabel("群名称").fill(groupTitle);
   await page.getByRole("button", { name: "新增成员", exact: true }).click();
 

@@ -155,7 +155,7 @@ test("submitting guidance clears the form without leaving an unexplained footer"
   await input.fill("继续核对原计划中的未完成项");
   await page.getByRole("button", { name: "发送", exact: true }).click();
   await expect(input).toHaveValue("");
-  expect(fixture.submissions).toHaveLength(1);
+  await expect.poll(() => fixture.submissions.length).toBe(1);
   await expect(page.locator(".task-interaction [role=status]")).toHaveCount(0);
   await expect(page.getByText("已保存，正在继续这个任务。")).toHaveCount(0);
 });

@@ -168,6 +168,13 @@ export function TaskInteraction({
         }, w.title);
         setAsideOpen(true);
       }
+      // Acceptance and display refresh have separate failure boundaries.
+      try {
+        await refresh();
+        window.dispatchEvent(new Event("devflow-activity"));
+      } catch (refreshError) {
+        setError(`指导已成功发送，但页面数据刷新失败：${String(refreshError instanceof Error ? refreshError.message : refreshError)}`);
+      }
     } catch (error) {
       if (!accepted) draftApi.resolveSubmissionFailure(submission, error);
       setError(String(error instanceof Error ? error.message : error));
@@ -175,13 +182,6 @@ export function TaskInteraction({
     } finally {
       sendingRef.current = false;
       setPending(false);
-    }
-    // Acceptance and display refresh have separate failure boundaries.
-    try {
-      await refresh();
-      window.dispatchEvent(new Event("devflow-activity"));
-    } catch (refreshError) {
-      setError(`指导已成功发送，但页面数据刷新失败：${String(refreshError instanceof Error ? refreshError.message : refreshError)}`);
     }
   };
   const submitComposer = async (payload: ConversationComposerSubmit) => {
