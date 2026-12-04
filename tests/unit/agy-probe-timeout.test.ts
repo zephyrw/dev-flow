@@ -3,6 +3,27 @@ import { expect, it, vi } from "vitest";
 import { AgyAccountJobRunner } from "../../packages/process/src/agy-account-job-runner.js";
 import type { ProcessManager } from "../../packages/process/src/manager.js";
 
+it.each(["confirmed_exited", "unknown"])("rechecks the same timed-out probe after late cleanup (%s)", async status => {
+  const job = { id: "agy_probe", attempt_id: "attempt_one" };
+  const stop = vi.fn(async () => ({ status }));
+  const manager = {
+    start: () => Object.assign(new EventEmitter(), {
+      id: job.id, identity: job, termination_reason: "timeout",
+      completion: Promise.reject(Object.assign(new Error("cleanup"), { code: "PROCESS_STOP_UNCONFIRMED" })),
+    }),
+    stop, observe: async () => ({ state: "confirmed_exited" }),
+  };
+  const runner = new AgyAccountJobRunner("unused", manager as unknown as ProcessManager);
+  const result = runner.runAuxiliaryProbe({ executable: "unused", args: [],
+    lease: { lease_id: "fixture", operation_id: "fixture", realm_id: "fixture", control_generation: 1,
+      auth_epoch: 1, usage_kind: "probe", issued_at: new Date().toISOString() } });
+  if (status === "confirmed_exited")
+    await expect(result).resolves.toMatchObject({ code: -1, termination_reason: "timeout" });
+  else
+    await expect(result).rejects.toMatchObject({ code: "PROCESS_STOP_UNCONFIRMED", probeJob: job });
+  expect(stop).toHaveBeenCalledExactlyOnceWith(job.id, "timeout");
+});
+
 it("preserves a confirmed auxiliary timeout instead of reducing it to model denial", async () => {
   const managed = Object.assign(new EventEmitter(), {
     completion: Promise.resolve({ code: -1, confirmed: true, termination_reason: "timeout" }),

@@ -67,6 +67,8 @@ export class AgyAccountRepository {
 
   saveRealm(realm: AgyRealm): void {
     const validated = AgyRealmSchema.parse(realm);
+    if (validated.last_error !== "process_stop_unconfirmed" || validated.pending_operation_id)
+      delete validated.blocked_probe;
     const current = this.getRealm(validated.realm_id);
     if (current && current.control_generation > validated.control_generation)
       throw new Error("control_generation_conflict");

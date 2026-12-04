@@ -691,7 +691,7 @@ export class AgyAccountService {
       reset_clock_skew_seconds: settings.reset_clock_skew_seconds,
       active_category: context.category,
     });
-    const { active_secret_ref: _secret, ...publicRealm } = realm ?? {};
+    const { active_secret_ref: _secret, blocked_probe: _probe, ...publicRealm } = realm ?? {};
     return {
       accounts: displayAccounts.map((a) => AgyAccountDtoSchema.parse(a)),
       snapshots,
@@ -1080,10 +1080,38 @@ export class AgyAccountService {
     const deadline = setTimeout(() => abort.abort(new AccountServiceError("quota_refresh_timeout")), timeoutMs);
     return { abort, finish: () => { clearTimeout(deadline); if (this.backgroundProbeAbort === abort) this.backgroundProbeAbort = undefined; } };
   }
+  private probeExitConfirmed(realm: AgyRealm): boolean {
+    const job = realm.blocked_probe;
+    if (!job || realm.phase !== "blocked" || realm.last_error !== "process_stop_unconfirmed" ||
+        realm.pending_operation_id || realm.service_state === "blocked") return false;
+    const record = this.repository.getRecord<{
+      id: string; attempt_id: string; status: string; confirmed: boolean;
+      identity?: { id: string; attempt_id: string };
+    }>("process_record", job.id);
+    return record?.id === job.id && record.attempt_id === job.attempt_id &&
+      record.identity?.id === job.id && record.identity.attempt_id === job.attempt_id &&
+      record.confirmed === true && (record.status === "exited" || record.status === "failed");
+  }
+
+  // Called only under the domain lock and coordinator. Missing evidence must
+  // never unblock a switch, a login, or an unrelated process with a reused PID.
+  private reconcileProbeExit(realmId: string) {
+    const realm = this.repository.getRealm(realmId);
+    if (!realm || realm.last_error !== "process_stop_unconfirmed") return true;
+    if (!this.authHost.isDomainLockHeld(realmId) || !this.probeExitConfirmed(realm)) return false;
+    this.repository.saveRealm({ ...realm, phase: "idle", last_error: undefined,
+      blocked_probe: undefined, revision: realm.revision + 1 });
+    return true;
+  }
+
   private retainUnconfirmedProbe(realmId: string, error: unknown, release?: () => Promise<void>): boolean {
     if (!/PROCESS_STOP_UNCONFIRMED/i.test(String((error as any)?.code ?? (error as any)?.message ?? error))) return false;
     const realm = this.repository.getRealm(realmId);
     if (realm) {
+      if (realm.last_error !== "process_stop_unconfirmed") {
+        const job = (error as { probeJob?: AgyRealm["blocked_probe"] }).probeJob;
+        realm.blocked_probe = !realm.pending_operation_id && job?.id && job.attempt_id ? job : undefined;
+      }
       realm.phase = "blocked"; realm.last_error = "process_stop_unconfirmed"; realm.revision++;
       this.repository.saveRealm(realm);
       const operation = realm.pending_operation_id && this.repository.getOperation(realm.pending_operation_id);
@@ -1106,13 +1134,17 @@ export class AgyAccountService {
     const existingState = this.getQuotaRefresh(realmId);
     const running = this.quotaRefreshes.get(realmId)?.state;
     if (running && running.account_id === account && running.auth_epoch === realm?.auth_epoch) return existingState;
+    if (realm?.last_error === "process_stop_unconfirmed" && existingState?.status === "failed" &&
+        existingState.error === realm.last_error && existingState.account_id === account &&
+        existingState.auth_epoch === realm.auth_epoch && !this.probeExitConfirmed(realm)) return existingState;
     const saved = account ? this.repository.getAccount(realmId, account) : undefined;
     const snapshots = account ? this.repository.listQuotaSnapshots(realmId, account) : [];
     const recent = (at: string) => this.clock.now() - Date.parse(at) < 60_000;
     const recentlyRefreshed = (existingState?.status === "succeeded" || existingState?.status === "partial") &&
       existingState.account_id === account && existingState.auth_epoch === realm?.auth_epoch &&
       existingState.finished_at && recent(existingState.finished_at);
-    if (!running && scope === "active_only" && !force && saved?.state !== "reauth_required" &&
+    if (!running && scope === "active_only" && !force && realm?.last_error !== "process_stop_unconfirmed" &&
+        existingState?.error !== "process_stop_unconfirmed" && saved?.state !== "reauth_required" &&
         !saved?.auth.quota_verification_pending && snapshots.length > 0 &&
         (recentlyRefreshed || snapshots.every(snapshot => snapshot.auth_epoch === realm?.auth_epoch &&
           snapshot.capability_verified && recent(snapshot.observed_at))))
@@ -1359,14 +1391,13 @@ export class AgyAccountService {
     try {
       signal.throwIfAborted();
       this.cleanStalePendingOperationLocked(realmId);
-      if (this.repository.getRealm(realmId)?.last_error === "process_stop_unconfirmed")
-        throw new AccountServiceError("process_stop_unconfirmed");
       if (!this.authHost.isDomainLockHeld(realmId)) {
         const lock = await this.authHost.acquireDomainLock(realmId);
         if (!lock.acquired) throw new AccountServiceError("domain_lock_not_held");
         release = lock.release;
       }
       signal.throwIfAborted();
+      if (!this.reconcileProbeExit(realmId)) throw new AccountServiceError("process_stop_unconfirmed");
       if (this.repository.getRealm(realmId)?.pending_operation_id)
         throw new AccountServiceError("operation_in_progress");
       await this.syncActiveAccountFromHostLocked(realmId, signal);
@@ -2991,6 +3022,8 @@ export class AgyAccountService {
             requestId: `restart_${randomUUID()}`,
           });
           await this.reconciler.reconcileStartup(realm.realm_id);
+          const current = this.repository.getRealm(realm.realm_id);
+          if (current && this.probeExitConfirmed(current)) this.requestQuotaRefresh(realm.realm_id, true);
         } else {
           // N04 修复：desired_enabled = false 的域保持 stopped，不改 desired=true
           // 仅当存在残留未收尾操作时才进入专用 cleanup 周期
@@ -3156,6 +3189,10 @@ export class AgyAccountService {
           realm.revision++;
           this.repository.saveRealm(realm);
           // Lost ownership blocks new admission, never stops healthy commands.
+          continue;
+        }
+        if (realm.service_state === "running" && this.probeExitConfirmed(realm)) {
+          this.requestQuotaRefresh(realm.realm_id, true);
           continue;
         }
         if (realm.service_state === "running" && realm.phase === "idle" && !realm.pending_operation_id) {

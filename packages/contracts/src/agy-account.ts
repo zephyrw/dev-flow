@@ -174,6 +174,7 @@ export const AgyRealmSchema = z.object({
   active_secret_ref: z.string().optional(),
   last_capture_at: z.string().optional(),
   last_error: z.string().optional(),
+  blocked_probe: z.object({ id: Id, attempt_id: Id }).optional(),
 });
 export type AgyRealm = z.infer<typeof AgyRealmSchema>;
 

@@ -69,7 +69,17 @@ export class AgyAccountJobRunner
     };
     signal?.addEventListener("abort", abort, { once: true });
     if (signal?.aborted) abort();
-    const completion = process.completion.finally(async () => {
+    const completion = process.completion.catch(async (error): Promise<Awaited<ManagedProcess["completion"]>> => {
+      if (interactive || error?.code !== "PROCESS_STOP_UNCONFIRMED") throw error;
+      // The first cleanup can time out just before the launcher closes its pipes.
+      // Join that cleanup before retrying the same managed job, never a bare PID.
+      const reason = process.termination_reason;
+      await new Promise<void>(resolve => setImmediate(resolve));
+      const stopped = await this.processes.stop(process.id, reason ?? "manual").catch(() => undefined);
+      if (stopped?.status === "confirmed_exited" || stopped?.status === "confirmed_not_started")
+        return { code: -1, termination_reason: reason ?? "manual" };
+      throw Object.assign(error, { probeJob: { id: process.id, attempt_id: process.identity?.attempt_id } });
+    }).finally(async () => {
       signal?.removeEventListener("abort", abort);
       if (
         (await this.processes.observe(process.id)).state === "confirmed_exited"
@@ -138,7 +148,7 @@ export class AgyAccountJobRunner
       options.startupTimeoutMs,
     );
     if (options.onStarted) void process.ready.then(options.onStarted).catch(() => {});
-    if (options.onExited) void process.completion.finally(async () => {
+    if (options.onExited) void completion.finally(async () => {
       if ((await this.processes.observe(process.id)).state === "confirmed_exited") options.onExited?.();
     }).catch(() => {});
     const stdout: Buffer[] = [],

@@ -144,6 +144,61 @@ it("cancels release-time quota collection and waits for its real exit before swi
   expect(f.repository.getRealm(realm)?.last_error).not.toBe("final_snapshot_failed");
 });
 
+it("keeps a failed refresh stable until the exact probe attempt confirms exit, then refreshes normally", async () => {
+  const f = await setup();
+  const job = { id: "agy_probe", attempt_id: "first" };
+  const probe = vi.spyOn(f.probe, "probeUsage").mockRejectedValueOnce(
+    Object.assign(new Error("stop unknown"), { code: "PROCESS_STOP_UNCONFIRMED", probeJob: job }));
+  await expect(f.service.syncAndRefreshQuotas()).rejects.toMatchObject({ code: "PROCESS_STOP_UNCONFIRMED" });
+  expect(f.repository.getRealm(realm)?.blocked_probe).toEqual(job);
+  const failed = f.service.getQuotaRefresh(realm);
+  expect(f.service.requestQuotaRefresh(realm, true)).toEqual(failed);
+  const record = { ...job, identity: job, status: "failed", confirmed: true };
+  for (const override of [{ confirmed: false }, { status: "running" }, { attempt_id: "other" },
+    { identity: { ...job, attempt_id: "other" } }]) {
+    f.repository.putRecord("process_record", job.id, "system", { ...record, ...override });
+    expect(f.service.requestQuotaRefresh(realm)).toEqual(failed);
+  }
+  expect(probe).toHaveBeenCalledTimes(1);
+  f.repository.putRecord("process_record", job.id, "system", record);
+  expect(f.service.requestQuotaRefresh(realm)).toMatchObject({ status: "running" });
+  await f.service.syncAndRefreshQuotas();
+  expect(probe).toHaveBeenCalledTimes(2);
+  expect(f.repository.getRealm(realm)?.phase).toBe("idle");
+  expect(f.repository.getRealm(realm)?.blocked_probe).toBeUndefined();
+  expect(f.repository.getRealm(realm)?.last_error).toBeUndefined();
+  expect(f.service.getQuotaRefresh(realm)?.status).toBe("succeeded");
+  expect(f.active()).toBe("a");
+});
+
+it("recovers a persisted probe blocker at startup only with matching terminal evidence", async () => {
+  const f = await setup();
+  const job = { id: "agy_probe", attempt_id: "first" };
+  const initial = f.repository.getRealm(realm)!;
+  f.repository.saveRealm({ ...initial, phase: "blocked", last_error: "process_stop_unconfirmed" });
+  f.repository.putRecord("process_record", job.id, "system", { ...job, identity: job, status: "exited", confirmed: true });
+  await f.service.reconcileStartup();
+  expect(f.repository.getRealm(realm)?.phase).toBe("blocked");
+  f.repository.saveRealm({ ...f.repository.getRealm(realm)!, blocked_probe: job });
+  await f.service.reconcileStartup();
+  await vi.waitFor(() => expect(f.service.getQuotaRefresh(realm)?.status).toBe("succeeded"));
+  expect(f.repository.getRealm(realm)?.phase).toBe("idle");
+  expect(f.repository.getRealm(realm)?.last_error).toBeUndefined();
+});
+
+it("rechecks late exit evidence on the service tick without an open account panel", async () => {
+  const f = await setup();
+  const job = { id: "agy_late", attempt_id: "one" };
+  f.repository.saveRealm({ ...f.repository.getRealm(realm)!, phase: "blocked",
+    last_error: "process_stop_unconfirmed", blocked_probe: job });
+  await f.service.tick(Date.now());
+  expect(f.repository.getRealm(realm)?.phase).toBe("blocked");
+  f.repository.putRecord("process_record", job.id, "system", { ...job, identity: job, status: "failed", confirmed: true });
+  await f.service.tick(Date.now());
+  await vi.waitFor(() => expect(f.service.getQuotaRefresh(realm)?.status).toBe("succeeded"));
+  expect(f.repository.getRealm(realm)?.phase).toBe("idle");
+});
+
 it("retains the credential lock and blocks switching when a cancelled probe cannot confirm exit", async () => {
   const f = await setup();
   let entered!: () => void; const started = new Promise<void>(resolve => { entered = resolve; });
