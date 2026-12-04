@@ -96,7 +96,8 @@ export async function bootstrapAccountService(
 
       const command: VerifiedLoginCommand = {
         executable: cliPath,
-        args: ["-i", "/login"],
+        // With no saved credential, the interactive CLI opens its own sign-in flow.
+        args: [],
         executable_fingerprint: fingerprint,
       };
       loginLauncher = new AgyLoginLauncher(runner, command);
