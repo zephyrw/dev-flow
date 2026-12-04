@@ -146,6 +146,8 @@ describe("AGY durable safety boundary", () => {
 
   it("does not reclassify an unknown CLI failure as a network retry", async () => {
     const f = await fixture(); await f.service.start({ realmId, requestId: "start" });
+    // A running desktop must not prevent restoring the verified original account.
+    f.processes.findExternalAgyProcesses = async () => [{ pid: 42, exe_path: "C:/fixture/Antigravity.exe" }];
     let probes = 0;
     f.probe.probeUsage = async () => { probes++; throw new Error("official_usage_probe_failed"); };
     const receipt = await f.service.requestOperation({ realm_id: realmId, request_id: "switch", kind: "switch", selection: { mode: "auto" } });
@@ -155,8 +157,9 @@ describe("AGY durable safety boundary", () => {
     expect(f.repo.getOperation(receipt.operation_id)?.retry_at).toBeUndefined();
   });
 
-  it("automatically tries the next candidate only after stopping the exhausted identity", async () => {
+  it("automatically tries the next candidate even when external process inventory is unavailable", async () => {
     const f = await fixture(); await f.service.start({ realmId, requestId: "start" }); f.state.actual.B = 0;
+    f.processes.findExternalAgyProcesses = async () => { throw new Error("inventory unavailable"); };
     const receipt = await f.service.requestOperation({ realm_id: realmId, request_id: "switch", kind: "switch", selection: { mode: "auto" } });
     await f.service.tick(now);
     expect(f.state.probes).toEqual(["B", "C"]); expect(f.state.active).toBe("saved_C");
@@ -178,6 +181,7 @@ describe("AGY durable safety boundary", () => {
 
   it("does not commit or relabel credentials when identity changes during a model probe", async () => {
     const f = await fixture(); await f.service.start({ realmId, requestId: "start" });
+    f.processes.findExternalAgyProcesses = async () => [{ pid: 42, exe_path: "C:/fixture/Antigravity.exe" }];
     f.probe.probeModelAccess = async () => { f.state.active = "external_C"; return true; };
     f.auth.inspectActive = async () => ({ exists: true, auth: { email: "C@example.test" } });
     const receipt = await f.service.requestOperation({ realm_id: realmId, request_id: "switch", kind: "switch", selection: { mode: "auto" } });
@@ -559,15 +563,23 @@ describe("AGY durable safety boundary", () => {
     expect(quota).not.toHaveBeenCalled();
   });
 
-  it("waits for the desktop before writing a replacement identity", async () => {
+  it("switches with desktop, IDE and CLI open without stopping any external process", async () => {
     const f = await fixture();
     await f.service.start({ realmId, requestId: "start" });
-    f.processes.findExternalAgyProcesses = async () => [{ pid: 42, exe_path: "C:/fixture/Antigravity.exe" }];
+    f.processes.findExternalAgyProcesses = async () => [
+      { pid: 42, exe_path: "C:/fixture/Antigravity.exe" },
+      { pid: 43, exe_path: "C:/fixture/Antigravity IDE.exe" },
+      { pid: 44, exe_path: "C:/fixture/agy.exe" },
+    ];
+    const stopped: number[] = [];
+    f.processes.stopProcess = async pid => { stopped.push(pid); return true; };
     const receipt = await f.service.requestOperation({ realm_id: realmId, request_id: "switch", kind: "switch",
       selection: { mode: "explicit", account_id: "B" } });
     await f.service.tick(now);
-    expect(f.state.writes).toEqual([]);
-    expect(f.repo.getOperation(receipt.operation_id)).toMatchObject({ phase: "failed", error: "account_identity_in_use" });
+    expect(f.state.writes).toEqual(["B"]);
+    expect(f.state.active).toBe("saved_B");
+    expect(f.repo.getOperation(receipt.operation_id)?.phase).toBe("completed");
+    expect(stopped).toEqual([]);
   });
 
   it("rejects an identity change between the quota query and credential capture", async () => {

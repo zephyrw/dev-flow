@@ -146,6 +146,15 @@ export function isExternalAgyDesktopProcess(process: ExternalProcessInfo): boole
   return /(?:^|[\\/])antigravity(?: ide)?(?:\.exe)?$/i.test(process.exe_path);
 }
 
+// A switch changes the selected account for future work. An open client
+// alone says nothing about whether the active identity changed concurrently.
+export async function externalProcessBlocksRestore(host: ProcessHostPort, kind: AgyAccountOperation["kind"]) {
+  if (kind === "switch") return false;
+  const external = await host.findExternalAgyProcesses();
+  return external.some(isExternalAgyDesktopProcess) ||
+    (["probe", "maintenance", "reauth"].includes(kind) && external.length > 0);
+}
+
 export interface ProcessHostPort {
   listManagedProcesses(realmId: string): Promise<ManagedProcessInfo[]>;
   findExternalAgyProcesses(): Promise<ExternalProcessInfo[]>;

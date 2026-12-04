@@ -1,5 +1,5 @@
 import type { AgyAccountRepository } from "./repository.js";
-import { isExternalAgyDesktopProcess } from "./ports.js";
+import { externalProcessBlocksRestore } from "./ports.js";
 import type {
   AuthHostPort,
   AccountProbePort,
@@ -166,9 +166,7 @@ export class AgyReconciler {
 
           if (matched !== op.before_secret_ref) {
             try {
-              const external = await this.processHost.findExternalAgyProcesses();
-              if (external.some(isExternalAgyDesktopProcess) ||
-                  (["probe", "maintenance", "reauth"].includes(op.kind) && external.length))
+              if (await externalProcessBlocksRestore(this.processHost, op.kind))
                 throw new Error("account_identity_in_use");
               await this.authHost.restoreBackup(realmId, op.before_secret_ref, matched);
               const matches = await this.authHost.compareActive(realmId, op.before_secret_ref);
@@ -310,9 +308,7 @@ export class AgyReconciler {
       return;
     }
     if (matched !== op.before_secret_ref) {
-      const external = await this.processHost.findExternalAgyProcesses();
-      if (external.some(isExternalAgyDesktopProcess) ||
-          (["probe", "maintenance", "reauth"].includes(op.kind) && external.length)) {
+      if (await externalProcessBlocksRestore(this.processHost, op.kind)) {
         op.phase = "blocked";
         op.error = "account_identity_in_use";
         op.revision++;

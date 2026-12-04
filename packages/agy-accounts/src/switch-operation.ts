@@ -9,11 +9,9 @@ import type {
   QuotaWindow,
 } from "../../contracts/src/agy-account.js";
 import type { AgyAccountRepository } from "./repository.js";
-import { isExternalAgyDesktopProcess } from "./ports.js";
 import type {
   AuthHostPort,
   AccountProbePort,
-  ProcessHostPort,
   AccountConsumerPort,
   ClockPort,
 } from "./ports.js";
@@ -58,7 +56,6 @@ export class SwitchOperationExecutor {
     private repository: AgyAccountRepository,
     private authHost: AuthHostPort,
     private probe: AccountProbePort,
-    private processHost: ProcessHostPort,
     private consumers: AccountConsumerPort[],
     private clock: ClockPort,
     private consumerIds: Map<AccountConsumerPort, string> = new Map(),
@@ -80,7 +77,7 @@ export class SwitchOperationExecutor {
         options.trigger === "manual_explicit" &&
         current.service_state === "stopped" && !current.desired_enabled);
     if (
-      !initialOperation ||
+      !initialOperation || initialOperation.kind !== "switch" ||
       !this.authHost.isDomainLockHeld(options.realmId) ||
       !canExecute(realm) ||
       realm.pending_operation_id !== options.operationId
@@ -115,10 +112,6 @@ export class SwitchOperationExecutor {
       )
         throw new Error("settings_revision_changed");
     };
-    guard();
-    if ((options.selection.mode !== "explicit" || options.selection.account_id !== realm.active_account_id) &&
-        (await this.processHost.findExternalAgyProcesses()).some(isExternalAgyDesktopProcess))
-      return { success: false, status: "error", message: "account_identity_in_use" };
     guard();
 
     const settings = this.repository.getSettings(options.realmId) ?? {
@@ -539,8 +532,6 @@ export class SwitchOperationExecutor {
       if (!expectedRef || !compareActiveMatches) {
         throw new Error("external_change:step7_compare_active_failed");
       }
-      if ((await this.processHost.findExternalAgyProcesses()).some(isExternalAgyDesktopProcess))
-        throw new Error("account_identity_in_use");
       guard();
       operation.install_target_ref = targetAcc.secret_ref;
       operation.install_target_account_id = targetAcc.id;

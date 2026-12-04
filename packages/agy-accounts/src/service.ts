@@ -56,7 +56,7 @@ import { computeDomainWait } from "./wait-policy.js";
 import { AgyDomainCoordinator } from "./coordinator.js";
 import { AgyLoginLauncher } from "./login.js";
 import { credentialCapabilitiesReady } from "./credential-capabilities.js";
-import { isExternalAgyDesktopProcess } from "./ports.js";
+import { externalProcessBlocksRestore } from "./ports.js";
 
 export class AccountServiceError extends Error {
   constructor(
@@ -283,7 +283,6 @@ export class AgyAccountService {
       this.repository,
       this.authHost,
       this.probe,
-      this.processHost,
       this.consumers,
       this.clock,
       this.consumerIds,
@@ -4379,12 +4378,8 @@ export class AgyAccountService {
         activeRef = ref;
         break;
       }
-    if (activeRef !== op.before_secret_ref) {
-      const external = await this.processHost.findExternalAgyProcesses();
-      const sharedProbe = op.kind === "probe" || op.kind === "maintenance" || op.kind === "reauth";
-      if ((sharedProbe && external.length) || external.some(isExternalAgyDesktopProcess))
-        throw new AccountServiceError("account_identity_in_use");
-    }
+    if (activeRef !== op.before_secret_ref && await externalProcessBlocksRestore(this.processHost, op.kind))
+      throw new AccountServiceError("account_identity_in_use");
     if (!activeRef && op.install_target_account_id &&
         op.cancel_requested) {
       const target = this.repository.getAccount(op.realm_id, op.install_target_account_id);
